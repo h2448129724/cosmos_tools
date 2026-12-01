@@ -328,7 +328,13 @@ class DataTransferPage(QWidget):
     def _finished(self):
         result = self._result or {}
         failed = bool(self._error or self._result is None or result.get('failed'))
-        state = TaskStatus.FAILED if failed else (TaskStatus.STOPPED if result.get('stopped') else TaskStatus.SUCCESS)
+        if result.get('stopped') or self.worker.stopped.is_set():
+            state = TaskStatus.STOPPED
+            if not result.get('stopped'):
+                self.status.setText('已停止，已处理文件会保留。')
+                self._append_log(self.status.text())
+        else:
+            state = TaskStatus.FAILED if failed else TaskStatus.SUCCESS
         if self.task_center is not None and self._task_id:
             output = result.get('output', '') if result.get('operation') != 'check' else result.get('report', '')
             self.task_center.finish(self._task_id, state, output)

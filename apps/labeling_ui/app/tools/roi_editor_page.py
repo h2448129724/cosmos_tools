@@ -474,21 +474,31 @@ class RoiConfigEditorPage(BaseToolPage):
         self._current_field = self._roi_fields[self._current_field_index]
         self._load_current_field_rects()
 
-    def _load_current_image(self):
+    def _load_current_image(self) -> bool:
         image_path = self._sample_image_paths.get(self._current_image_side, "")
         self._sync_sample_path_entry()
-        if not image_path:
-            self._suspend_rect_sync = True
-            self._preview.set_pixmap(cv2_to_qpixmap(None))
-            self._suspend_rect_sync = False
-            self._image_meta.setText(f"当前图片：{self._current_image_side} 未选择")
-            return
-        img = read_image(image_path)
+        img = None
+        error = ""
+        if image_path:
+            try:
+                img = read_image(image_path)
+                if img is None:
+                    error = f"无法读取图片：{image_path}"
+            except Exception as exc:
+                error = f"无法读取图片：{image_path}\n{exc}"
         self._suspend_rect_sync = True
         self._preview.set_pixmap(cv2_to_qpixmap(img), preserve_rects=False)
         self._suspend_rect_sync = False
+        if img is None:
+            if error:
+                self._image_meta.setText(f"当前图片：{Path(image_path).name} 加载失败")
+                QMessageBox.warning(self, "加载失败", error)
+            else:
+                self._image_meta.setText(f"当前图片：{self._current_image_side} 未选择")
+            return False
         height, width = img.shape[:2]
         self._image_meta.setText(f"当前图片：{Path(image_path).name}  ({width} x {height})")
+        return True
 
     def _sync_side_combo(self):
         idx = 0 if self._current_image_side == "top" else 1
@@ -554,9 +564,10 @@ class RoiConfigEditorPage(BaseToolPage):
         image_path = Path(path)
         self._sample_image_paths[side] = str(image_path)
         self._sync_sample_path_entry()
-        self._load_current_image()
+        loaded = self._load_current_image()
         self._restore_current_field_rects()
-        self._status.setText(f"已指定 {side.upper()} 样本图：{image_path.name}")
+        if loaded:
+            self._status.setText(f"已指定 {side.upper()} 样本图：{image_path.name}")
 
     def _clear_sample_image(self):
         side = self._current_image_side
@@ -703,7 +714,11 @@ class RoiConfigEditorPage(BaseToolPage):
         if self._current_field is None or self._config_data is None:
             QMessageBox.warning(self, "提示", "请先加载配置并选择一个 ROI 字段。")
             return
-        rects = self._preview.get_roi_rects()
+        rects = [
+            rect
+            for rect, (field_index, _) in zip(self._preview.get_roi_rects(), self._display_rect_map)
+            if field_index == self._current_field_index
+        ]
         _write_rects_back(self._current_field, self._config_data, rects)
         self._status.setText(f"已写入内存配置：{self._current_field.display_name}")
 

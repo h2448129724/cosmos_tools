@@ -570,6 +570,10 @@ class DbNgPage(QWidget):
 
     def _finished(self):
         worker = self.worker
+        if worker is not None and worker.scan_only:
+            completed = self.plan is not None and not self.control.stopped.is_set()
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(100 if completed else 0)
         self._set_busy(False)
         self.pause_button.setText("暂停")
         if worker is not None:

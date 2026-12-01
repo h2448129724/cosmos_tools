@@ -119,7 +119,9 @@ class CabfConfigActivity(QWidget):
             if config_path:
                 self.config_edit.setText(config_path)
                 loaded_path = str(self.document.path) if self.document is not None else ""
-                if Path(config_path).is_file() and str(Path(config_path).resolve()) != loaded_path:
+                if str(Path(config_path).resolve()) != loaded_path and (
+                    self.document is not None or Path(config_path).is_file()
+                ):
                     self._load_config()
                     return
             self._refresh_side_state()
@@ -369,6 +371,10 @@ class CabfConfigActivity(QWidget):
         try:
             self.document = CabfConfigDocument.load(self.config_edit.text().strip())
         except Exception as exc:
+            self.document = None
+            self.product_badge.setText("尚未加载配置")
+            self.edit_roi_button.setChecked(False)
+            self._refresh_side_state()
             self._show_error("配置加载失败", exc)
             return
         self.product_badge.setText(self.document.project_name)
@@ -416,9 +422,14 @@ class CabfConfigActivity(QWidget):
         self.source_edit.setText(self._reference_paths[self.side])
         self.reference_path_label.setText(self._reference_paths[self.side] or "尚未选择")
         if self.document is None:
+            self._visible_fields.clear()
+            self._rect_map.clear()
             self.field_list.clear()
+            self.roi_list.clear()
+            self.field_summary.setText("等待 CAB-F 配置。")
             self.template_path_label.setText("未读取")
             self._rebuild_canvas()
+            self._refresh_validation()
             return
         template_path = self.document.template_path(self.side)
         self.template_path_label.setText(str(template_path) if template_path else "未配置")
@@ -641,11 +652,19 @@ class CabfConfigActivity(QWidget):
     def _save_rois(self) -> None:
         if self.document is None:
             return
-        size = self._reference_sizes[self.side]
-        if size and self.document.validate_rois(self.side, size):
-            self.status_label.setText("存在越界或无效 ROI，请修正后再保存。")
-            return
         try:
+            invalid_sides = []
+            for side, size in self._reference_sizes.items():
+                reference_path = self._reference_paths[side]
+                if size is None and reference_path:
+                    _, size = _load_preview_pixmap(reference_path)
+                    self._reference_sizes[side] = size
+                if size is not None and self.document.validate_rois(side, size):
+                    invalid_sides.append(side.upper())
+            if invalid_sides:
+                sides = "、".join(invalid_sides)
+                self.status_label.setText(f"{sides} 存在越界或无效 ROI，请修正后再保存。")
+                return
             self.document.save_rois()
         except Exception as exc:
             self._show_error("ROI 保存失败", exc)

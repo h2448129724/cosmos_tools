@@ -54,7 +54,9 @@ def inspect_database(path, table=None, column=None, keyword="", order=None, desc
         if table not in tables:
             raise ValueError("数据表不存在，请重新打开数据库")
         quoted = quote_identifier(table)
-        schema = connection.execute(f"PRAGMA table_info({quoted})").fetchall()
+        # Generated columns are visible in query results. Hidden virtual-table
+        # columns are internal, and the schema view uses the original six fields.
+        schema = [row[:6] for row in connection.execute(f"PRAGMA table_xinfo({quoted})") if row[6] != 1]
         columns = [row[1] for row in schema]
         for name in (column, order):
             if name is not None and name not in columns:
@@ -81,7 +83,8 @@ def inspect_database(path, table=None, column=None, keyword="", order=None, desc
         )
         total = connection.execute(f"SELECT COUNT(*) FROM {quoted}{where}", params).fetchone()[0]
         offset = min(offset, max(0, ((total - 1) // limit) * limit))
+        projection = ", ".join(quote_identifier(name) for name in columns)
         rows = connection.execute(
-            f"SELECT * FROM {quoted}{where}{sorting} LIMIT ? OFFSET ?", [*params, limit, offset]
+            f"SELECT {projection} FROM {quoted}{where}{sorting} LIMIT ? OFFSET ?", [*params, limit, offset]
         ).fetchall()
         return dict(tables=tables, table=table, schema=schema, columns=columns, rows=rows, total=total, offset=offset)

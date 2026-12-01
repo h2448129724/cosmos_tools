@@ -14,11 +14,11 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -32,9 +32,10 @@ from PySide6.QtWidgets import (
 )
 
 from cosmos_toolbox.ui import ActionBar, CollapsibleLogPanel, PageHeader, StatusBanner, set_ui_role
+from cosmos_toolbox.ui.shortcuts import bind_page_shortcuts
 from img_tools.core.image_cache import ImagePrefetcher, neighbours
 from img_tools.ui.qt_image import bind_cache_to_widget
-from img_tools.core.image_io import iter_image_files
+from img_tools.core.image_io import IMAGE_SUFFIXES, iter_image_files
 from img_tools.core.models import Roi
 from img_tools.ui.canvas import ImageCanvas
 
@@ -61,6 +62,7 @@ class ImageWorkspacePage(QWidget):
         self._workspace_key = "image"
         self._project_image_dir = ""
         self._rois: list[Roi] = []
+        self.setAcceptDrops(True)
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -110,6 +112,10 @@ class ImageWorkspacePage(QWidget):
         self.log_box.setMinimumHeight(56)
         self.log_box.setPlaceholderText("任务反馈")
         outer.addWidget(self.log_panel)
+        bind_page_shortcuts(self, {
+            Qt.Key.Key_A: lambda: self._step_file(-1),
+            Qt.Key.Key_D: lambda: self._step_file(1),
+        })
 
     def _build_file_panel(self) -> QWidget:
         panel = QFrame()
@@ -157,16 +163,16 @@ class ImageWorkspacePage(QWidget):
         self.fixed_size_check.setAccessibleName("使用固定 ROI 尺寸")
         self.fixed_size_check.toggled.connect(self._sync_fixed_roi_size)
         roi_layout.addWidget(self.fixed_size_check)
-        form = QFormLayout()
         self.width_box = self._spin_box(100)
         self.height_box = self._spin_box(100)
         self.width_box.setAccessibleName("ROI 宽度")
         self.height_box.setAccessibleName("ROI 高度")
-        form.addRow("宽", self.width_box)
-        form.addRow("高", self.height_box)
+        roi_layout.addWidget(QLabel("宽"))
+        roi_layout.addWidget(self.width_box)
+        roi_layout.addWidget(QLabel("高"))
+        roi_layout.addWidget(self.height_box)
         self.width_box.valueChanged.connect(self._sync_fixed_roi_size)
         self.height_box.valueChanged.connect(self._sync_fixed_roi_size)
-        roi_layout.addLayout(form)
         self.image_info = QLabel("未打开图片")
         self.image_info.setWordWrap(True)
         set_ui_role(self.image_info, "muted")
@@ -213,6 +219,57 @@ class ImageWorkspacePage(QWidget):
             self._current_image = None
             self.canvas.set_image(None)
             self.image_info.setText("未打开图片")
+
+    def _step_file(self, delta: int) -> None:
+        if not self._files:
+            return
+        row = self.file_list.currentRow()
+        if row < 0:
+            row = 0
+        new_row = max(0, min(len(self._files) - 1, row + delta))
+        if new_row != row:
+            self.file_list.setCurrentRow(new_row)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802 - Qt interface
+        if self._collect_drop_files(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:  # noqa: N802 - Qt interface
+        if self._collect_drop_files(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802 - Qt interface
+        files = self._collect_drop_files(event.mimeData())
+        if not files:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self._set_files(files)
+        self.task_feedback.set_status(f"已拖入载入 {len(files)} 张图片。", "info")
+
+    def _collect_drop_files(self, mime) -> list[Path]:
+        if not mime.hasUrls():
+            return []
+        files: list[Path] = []
+        seen: set[Path] = set()
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            if path.is_dir():
+                for image_path in iter_image_files(path):
+                    if image_path not in seen:
+                        seen.add(image_path)
+                        files.append(image_path)
+            elif path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES:
+                if path not in seen:
+                    seen.add(path)
+                    files.append(path)
+        return files
 
     def _select_file(self, index: int) -> None:
         if not 0 <= index < len(self._files):

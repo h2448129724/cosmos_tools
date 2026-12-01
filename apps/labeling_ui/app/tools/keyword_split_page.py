@@ -102,6 +102,14 @@ class KeywordSplitPage(BaseToolPage):
         self._log = make_log_box("运行日志...")
         lay.addWidget(make_log_card(self._log))
 
+    def apply_project_context(self, state) -> None:
+        if self._in_entry.text().strip():
+            return
+        for path in (getattr(state, "image_dir", ""), getattr(state, "dataset_root", "")):
+            if path and os.path.isdir(path):
+                self._in_entry.setText(os.fsdecode(path))
+                return
+
     def _pick_dir(self, entry: QLineEdit):
         d = QFileDialog.getExistingDirectory(self._mw, "选择目录", entry.text() or ".")
         if d:

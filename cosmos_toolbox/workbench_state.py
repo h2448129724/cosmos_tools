@@ -14,6 +14,7 @@ class WorkbenchEventKind(StrEnum):
     ROUTE_DEPTH_CHANGED = "route_depth_changed"
     INSPECTOR_TOGGLED = "inspector_toggled"
     INSPECTOR_CLOSED = "inspector_closed"
+    NAVIGATION_TOGGLED = "navigation_toggled"
     VIEWPORT_RESIZED = "viewport_resized"
     TASKS_CHANGED = "tasks_changed"
 
@@ -45,13 +46,17 @@ class WorkbenchState:
     active_capability_key: str = "overview"
     route_depth: int = 0
     inspector_open: bool = False
+    navigation_collapsed: bool = False
     viewport_width: int = 1540
     active_task_count: int = 0
     activity_owns_header: bool = False
 
     @property
     def layout(self) -> LayoutPresentation:
-        return layout_presentation(self.viewport_width)
+        base = layout_presentation(self.viewport_width)
+        if self.navigation_collapsed and not base.navigation_compact:
+            return evolve(base, navigation_compact=True)
+        return base
 
     @property
     def activity_header_visible(self) -> bool:
@@ -114,6 +119,17 @@ def transition_workbench(state: WorkbenchState, event: WorkbenchEvent) -> Workbe
             next_state,
             (WorkbenchIntent(WorkbenchIntentKind.UPDATE_INSPECTOR, opened),),
         )
+
+    if kind is WorkbenchEventKind.NAVIGATION_TOGGLED:
+        previous_layout = state.layout
+        if event.value is None and layout_presentation(state.viewport_width).navigation_compact:
+            return WorkbenchTransition(state)
+        collapsed = not state.navigation_collapsed if event.value is None else bool(event.value)
+        next_state = evolve(state, navigation_collapsed=collapsed)
+        intents: tuple[WorkbenchIntent, ...] = ()
+        if next_state.layout != previous_layout:
+            intents = (WorkbenchIntent(WorkbenchIntentKind.UPDATE_LAYOUT, next_state.layout),)
+        return WorkbenchTransition(next_state, intents)
 
     if kind is WorkbenchEventKind.VIEWPORT_RESIZED:
         width = max(0, int(event.value or 0))

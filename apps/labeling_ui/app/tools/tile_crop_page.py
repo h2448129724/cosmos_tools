@@ -99,6 +99,14 @@ class AutoTileCropPage(BaseToolPage):
         self._log = make_log_box("运行日志...")
         lay.addWidget(make_log_card(self._log))
 
+    def apply_project_context(self, state) -> None:
+        if self._in_entry.text().strip():
+            return
+        for path in (getattr(state, "image_dir", ""), getattr(state, "dataset_root", "")):
+            if path and os.path.isdir(path):
+                self._in_entry.setText(os.fsdecode(path))
+                return
+
     def _pick_dir(self, entry: QLineEdit):
         d = QFileDialog.getExistingDirectory(self._mw, "选择目录", entry.text() or ".")
         if d:
@@ -115,9 +123,13 @@ class AutoTileCropPage(BaseToolPage):
         if not files:
             QMessageBox.warning(self._mw, "提示", "目录中没有图片文件")
             return
-        img = read_image(files[0])
+        try:
+            img = read_image(files[0])
+        except Exception as exc:
+            QMessageBox.warning(self._mw, "提示", f"无法读取图片：{files[0]}\n{exc}")
+            return
         if img is None:
-            QMessageBox.warning(self._mw, "提示", "无法读取图片")
+            QMessageBox.warning(self._mw, "提示", f"无法读取图片：{files[0]}")
             return
 
         tile_w = self._spin_w.value()

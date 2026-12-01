@@ -6,12 +6,15 @@ import os
 import threading
 from types import SimpleNamespace
 
-from PySide6.QtCore import QEvent, QThread, Signal
-from PySide6.QtWidgets import (QWidget, QVBoxLayout, QPlainTextEdit, QPushButton,
-                              QCheckBox, QComboBox, QLabel, QFileDialog, QMessageBox,
-                              QProgressBar, QScrollArea, QSpinBox, QTreeView, QListView, QAbstractItemView)
+from PySide6.QtCore import QEvent, Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QListView,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+    QTreeView, QVBoxLayout, QWidget,
+)
 
-from .ui.primitives import ActionBar, PageHeader
+from .ui.primitives import ActionBar, MetricGrid, PageHeader, SectionSurface, StatusBanner
+from .ui.theme import StatusTone
 from .worker_task_bridge import WorkerTaskBridge
 from . import png_compress
 
@@ -61,63 +64,133 @@ class PngWorker(QThread):
         self.result.emit(report)
 
 
+class _FolderEditor(QPlainTextEdit):
+    folders_dropped = Signal(list)
+
+    @staticmethod
+    def _folders(mime_data):
+        return [
+            url.toLocalFile() for url in mime_data.urls()
+            if url.isLocalFile() and os.path.isdir(url.toLocalFile())
+        ]
+
+    def dragEnterEvent(self, event):
+        if not event.mimeData().hasUrls():
+            super().dragEnterEvent(event)
+        elif self._folders(event.mimeData()):
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        if not event.mimeData().hasUrls():
+            super().dropEvent(event)
+            return
+        folders = self._folders(event.mimeData())
+        if folders:
+            self.folders_dropped.emit(folders)
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+
 class PngCompressPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.worker = None
         self._task_bridge = None
+        self._project_image_dir = ''
         self.setProperty('ownsPageHeader', True)
         outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
+        scroll.setObjectName('pngCompressScroll')
         scroll.setWidgetResizable(True)
+        scroll.viewport().setObjectName('pngCompressViewport')
         content = QWidget()
+        content.setObjectName('pngCompressContent')
         layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
         scroll.setWidget(content)
+        scroll.setStyleSheet(
+            '#pngCompressScroll, #pngCompressViewport, #pngCompressContent '
+            '{ background: transparent; border: none; }'
+        )
         outer.addWidget(scroll)
-        layout.addWidget(PageHeader('图片压缩 · PNG / JPG'))
-        explanation = QLabel('选择一个或多个文件夹 → 设置质量数值 → 开始压缩。\n'
-                             'JPG 保持分辨率，数值越低通常文件越小、细节损失越多；默认保留原 PNG。')
-        explanation.setToolTip('JPG 仅支持 8 位灰度/RGB，不保留 PNG 元数据。请停止其他写入程序；大图需要数 GB 内存，'
-                               '暂停或停止需等待当前编码返回。不支持的文件会保留并报告。')
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
-        self.sources = QPlainTextEdit()
-        self.sources.setPlaceholderText('每行一个文件夹，可多次添加；也可直接粘贴多个路径')
-        self.sources.setMinimumHeight(75)
-        self.sources.setMaximumHeight(120)
-        layout.addWidget(self.sources)
+        header = PageHeader('图片压缩 · PNG / JPG', '批量无损压缩 PNG，或转换为保留原分辨率的 JPG。')
+        header.setToolTip('JPG 仅支持 8 位灰度/RGB，不保留 PNG 元数据。请停止其他写入程序；大图需要数 GB 内存，'
+                          '暂停或停止需等待当前编码返回。不支持的文件会保留并报告。')
+        layout.addWidget(header)
+
+        inputs = SectionSurface('输入文件夹')
+        layout.addWidget(inputs)
+        self.sources = _FolderEditor()
+        self.sources.setAccessibleName('输入文件夹路径')
+        self.sources.setPlaceholderText('拖入文件夹，或粘贴路径（每行一个）')
+        self.sources.setFixedHeight(76)
+        self.sources.folders_dropped.connect(self._append_sources)
+        inputs.body_layout.addWidget(self.sources)
+        self.add = QPushButton('选择文件夹（可多选）')
+        self.add_project_dir = QPushButton('加入项目图片目录')
+        self.add_project_dir.setProperty('compact', True)
+        self.add_project_dir.setEnabled(False)
+        self.add_project_dir.setToolTip('请先在项目设置中配置图片目录')
+        self.add_project_dir.clicked.connect(self._append_project_dir)
+        clear = QPushButton('清空')
+        clear.setProperty('compact', True)
+        clear.setAccessibleName('清空输入文件夹')
+        clear.clicked.connect(self.sources.clear)
         self.recursive = QCheckBox('包含子文件夹')
         self.recursive.setChecked(True)
-        layout.addWidget(self.recursive)
+        inputs.body_layout.addWidget(ActionBar((self.add, self.add_project_dir, clear, self.recursive)))
+
+        settings = SectionSurface('压缩设置')
+        layout.addWidget(settings)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.FieldsStayAtSizeHint)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+        settings.body_layout.addLayout(form)
         self.mode = QComboBox()
         self.mode.addItem('PNG 无损原地压缩', 'png')
         self.mode.addItem('PNG → JPG 有损压缩（同目录、同名）', 'jpg')
         self.mode.setCurrentIndex(1)
-        layout.addWidget(self.mode)
+        form.addRow('压缩方式', self.mode)
         self.quality = QSpinBox()
         self.quality.setRange(1, 100)
         self.quality.setValue(95)
         self.quality.setPrefix('JPG 质量（1–100）：')
+        self.quality.setMaximumWidth(260)
         self.quality.setToolTip('数值越高通常体积越大；100 仍是有损。默认 95，支持时使用 4:4:4 色度采样。')
-        layout.addWidget(self.quality)
+        form.addRow(self.quality)
         self.delete_source = QCheckBox('JPG 校验成功且更小后，永久删除对应 PNG（不可恢复）')
-        layout.addWidget(self.delete_source)
+        form.addRow(self.delete_source)
         self.optimize = QCheckBox('重新优化 PNG 滤波（推荐；使用现有 OpenCV，解码像素校验）')
         self.optimize.setChecked(True)
-        layout.addWidget(self.optimize)
         self.level = QComboBox()
+        self.level.setMaximumWidth(320)
         for title, value in [('标准无损压缩（推荐）', 6), ('快速无损压缩', 1), ('最大压缩（更慢，不保证明显更小）', 9)]:
             self.level.addItem(title, value)
-        layout.addWidget(self.level)
-        actions = ActionBar()
-        layout.addWidget(actions)
-        self.add = QPushButton('选择文件夹（可多选）')
+        form.addRow(self.level)
+        form.addRow(self.optimize)
+
+        execution = SectionSurface('执行与汇总')
+        layout.addWidget(execution, 1)
         self.scan = QPushButton('扫描')
         self.start = QPushButton('开始原地压缩')
+        self.start.setProperty('buttonRole', 'primary')
         self.pause = QPushButton('暂停')
         self.stop = QPushButton('停止')
-        for button in (self.add, self.scan, self.start, self.pause, self.stop):
-            actions.add_widget(button)
+        execution.body_layout.addWidget(ActionBar((self.scan, self.start, self.pause, self.stop)))
         self.pause.setEnabled(False)
         self.stop.setEnabled(False)
         self.add.clicked.connect(self._add)
@@ -125,12 +198,25 @@ class PngCompressPage(QWidget):
         self.start.clicked.connect(lambda: self._start(False))
         self.pause.clicked.connect(self._pause)
         self.stop.clicked.connect(self._stop)
+        self._status = StatusBanner('等待扫描或压缩')
+        execution.body_layout.addWidget(self._status)
         self.progress = QProgressBar()
-        layout.addWidget(self.progress)
+        execution.body_layout.addWidget(self.progress)
+        self._summary = MetricGrid()
+        self._summary.hide()
+        execution.body_layout.addWidget(self._summary)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
+        self.log.setProperty('uiRole', 'logViewer')
+        self.log.setAccessibleName('运行日志')
+        self.log.setPlaceholderText('扫描与压缩详情会显示在此处')
+        self.log.setMinimumHeight(92)
         self.log.setMaximumBlockCount(2000)
-        layout.addWidget(self.log, 1)
+        execution.body_layout.addWidget(self.log, 1)
+        self._settings_widgets = (
+            self.sources, self.recursive, self.optimize, self.level, self.mode,
+            self.quality, self.delete_source, self.add_project_dir, clear, self.add, self.scan, self.start,
+        )
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self._mode_changed()
 
@@ -162,6 +248,19 @@ class PngCompressPage(QWidget):
                 unique.setdefault(os.path.normcase(os.path.normpath(path)), path)
         self.sources.setPlainText('\n'.join(unique.values()))
 
+    def apply_project_context(self, state) -> None:
+        root = str(getattr(state, 'image_dir', '') or getattr(state, 'dataset_root', '') or '').strip()
+        valid = bool(root and os.path.isdir(root))
+        self._project_image_dir = root if valid else ''
+        self.add_project_dir.setEnabled(valid and self.worker is None)
+        self.add_project_dir.setToolTip(
+            f'将项目图片目录加入列表：{root}' if valid else '请先在项目设置中配置图片目录'
+        )
+
+    def _append_project_dir(self) -> None:
+        if self._project_image_dir and os.path.isdir(self._project_image_dir):
+            self._append_sources([self._project_image_dir])
+
     def _start(self, scan_only):
         if self.worker is not None:
             return
@@ -177,6 +276,8 @@ class PngCompressPage(QWidget):
                 warning + '\n同名 JPG 不覆盖。请停止其他写入程序。是否继续？') != QMessageBox.StandardButton.Yes:
             return
         self.log.clear()
+        self._summary.hide()
+        self._status.set_status('正在扫描 PNG 文件…', StatusTone.RUNNING)
         self.progress.setRange(0, 0)
         self.worker = PngWorker(dict(sources=sources, recursive=self.recursive.isChecked(), level=self.level.currentData(),
                                     optimize=self.optimize.isChecked(), mode=self.mode.currentData(), quality=self.quality.value(),
@@ -191,18 +292,37 @@ class PngCompressPage(QWidget):
             self._task_bridge = WorkerTaskBridge(self, center, self.worker, 'PNG 扫描' if scan_only else '图片压缩 / 转换',
                                                   'images.png_compress', '', self._stop)
         self.worker.finished.connect(self._finished)
-        for widget in (self.sources, self.recursive, self.optimize, self.level, self.mode, self.quality, self.delete_source, self.add, self.scan, self.start):
+        for widget in self._settings_widgets:
             widget.setEnabled(False)
         self.pause.setEnabled(True)
         self.stop.setEnabled(True)
         self.worker.start()
 
     def _progress(self, fact):
+        if self.progress.maximum() == 0 and self.worker and not (
+            self.worker.control.paused.is_set() or self.worker.control.stopped.is_set()
+        ):
+            self._status.set_status('正在处理图片…', StatusTone.RUNNING)
         self.progress.setRange(0, fact['total'])
         self.progress.setValue(fact['current'])
         self.log.appendPlainText(fact['message'])
 
     def _result(self, result):
+        self._summary.set_metrics((
+            ('扫描', str(result['count'])),
+            ('已处理', str(result['processed'])),
+            ('无损变小', str(result['compressed'])),
+            ('生成 JPG', str(result['converted'])),
+            ('失败 / 不支持', str(result['failed'])),
+            ('节省空间', f"{result['saved'] / 1024**2:.2f} MiB"),
+        ))
+        self._summary.show()
+        if result['stopped']:
+            self._status.set_status('任务已停止', StatusTone.WARNING)
+        elif result['failed']:
+            self._status.set_status('任务结束，部分文件处理失败或不受支持', StatusTone.WARNING)
+        else:
+            self._status.set_status('任务已完成', StatusTone.SUCCESS)
         self.log.appendPlainText(
             f"扫描 {result['count']} 张，原始总量 {result.get('bytes', 0) / 1024**3:.2f} GiB；"
             f"处理 {result['processed']} 张，无损变小 {result['compressed']} 张，生成 JPG {result['converted']} 张，"
@@ -221,20 +341,29 @@ class PngCompressPage(QWidget):
             else:
                 paused.set()
                 self.pause.setText('继续')
+            if not self.worker.control.stopped.is_set():
+                if paused.is_set():
+                    self._status.set_status('已请求暂停，当前操作结束后生效', StatusTone.WARNING)
+                else:
+                    self._status.set_status('任务正在运行…', StatusTone.RUNNING)
 
     def _stop(self):
         if self.worker:
             self.worker.control.stopped.set()
             self.worker.control.paused.clear()
             self.stop.setEnabled(False)
+            self._status.set_status('正在安全停止…', StatusTone.WARNING)
             if self._task_bridge:
                 self._task_bridge.center.cancel(self._task_bridge.task_id)
 
     def _finished(self):
         self.worker.deleteLater()
         self.worker = None
-        for widget in (self.sources, self.recursive, self.optimize, self.level, self.mode, self.quality, self.delete_source, self.add, self.scan, self.start):
-            widget.setEnabled(True)
+        for widget in self._settings_widgets:
+            if widget is self.add_project_dir:
+                widget.setEnabled(bool(self._project_image_dir))
+            else:
+                widget.setEnabled(True)
         self.pause.setEnabled(False)
         self.pause.setText('暂停')
         self.stop.setEnabled(False)

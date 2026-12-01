@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import Sequence
 from weakref import ref
 
-from PySide6.QtGui import QFont, QResizeEvent
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QFont, QKeyEvent, QKeySequence, QResizeEvent, QShortcut
 from PySide6.QtWidgets import QApplication, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QVBoxLayout, QWidget
 
 from .capabilities import Capability, CapabilityCatalog, STAGE_TITLES
@@ -14,7 +15,15 @@ from .page_router import PageRouter
 from .paths import TOOLBOX_ROOT, ensure_import_paths
 from .project_context import ProjectContext, ProjectState
 from .project_session import ArtifactKind, ProjectSession
-from .shell_widgets import ActivityHost, NavigationRail, ProjectHeader, ProjectInspector, TaskStatusStrip
+from .shell_widgets import (
+    ActivityHost,
+    CommandEntry,
+    CommandPaletteDialog,
+    NavigationRail,
+    ProjectHeader,
+    ProjectInspector,
+    TaskStatusStrip,
+)
 from .task_center import TaskCenter
 from .task_ledger import TaskStatus
 from .ui.theme import build_toolbox_stylesheet
@@ -85,7 +94,7 @@ class ToolboxWindow(QMainWindow):
         self._runtime = _ToolboxRuntime(self)
         self._workspace_widgets: dict[str, QWidget] = {}
         self._native_widgets: dict[str, QWidget] = {}
-        self._stack_indexes: dict[str, int] = {}
+        self._stack_widgets: dict[str, QWidget] = {}
         self._last_capability_for_workspace: dict[str, str] = {}
         self._current_capability_key = ""
         self._pending_return_capability_key: str | None = None
@@ -97,6 +106,7 @@ class ToolboxWindow(QMainWindow):
         self.setMinimumSize(960, 640)
         self.setStyleSheet(_toolbox_stylesheet())
         self.setCentralWidget(self._build_ui())
+        self._install_shortcuts()
 
         self.context.changed.connect(self._on_context_changed)
         self.project_session.changed.connect(self._on_session_changed)
@@ -117,6 +127,8 @@ class ToolboxWindow(QMainWindow):
 
         self.project_header = ProjectHeader()
         self.project_header.settings_requested.connect(self._toggle_inspector)
+        self.project_header.quick_jump_requested.connect(self.open_command_palette)
+        self.project_header.dataset_requested.connect(self._open_inspector_dataset)
         root_layout.addWidget(self.project_header)
 
         body = QWidget()
@@ -129,6 +141,7 @@ class ToolboxWindow(QMainWindow):
             for index in range(self.navigation.count())
         }
         self.navigation.currentChanged.connect(self._on_navigation_changed)
+        self.navigation.collapse_requested.connect(self._toggle_navigation)
         body_layout.addWidget(self.navigation)
 
         work_area = QWidget()
@@ -156,6 +169,7 @@ class ToolboxWindow(QMainWindow):
 
         self.task_status_strip = TaskStatusStrip()
         self.task_status_strip.open_requested.connect(lambda: self.navigate("project.tasks"))
+        self.task_status_strip.cancel_requested.connect(self.task_center.cancel)
         self.task_drawer = self.task_status_strip
         work_layout.addWidget(self.task_status_strip)
         body_layout.addWidget(work_area, 1)
@@ -187,8 +201,75 @@ class ToolboxWindow(QMainWindow):
         self.context_status.hide()
 
         self.overview = self._ensure_capability_widget(self.catalog.get("overview"))
+        self.command_palette = CommandPaletteDialog(
+            self.catalog,
+            extra_actions=(
+                CommandEntry(
+                    kind="action",
+                    target="toggle_inspector",
+                    title="打开 / 关闭项目设置",
+                    group="工作台",
+                    description="查看或修改数据集、图片、标注和产物目录 (Ctrl+,)",
+                    keywords=("设置", "路径", "数据集", "项目上下文", "inspector"),
+                ),
+                CommandEntry(
+                    kind="action",
+                    target="toggle_navigation",
+                    title="折叠 / 展开左侧导航栏",
+                    group="工作台",
+                    description="在大屏下切换紧凑侧栏以获得更大画布空间 (Ctrl+B)",
+                    keywords=("导航", "侧栏", "折叠", "展开", "sidebar"),
+                ),
+                CommandEntry(
+                    kind="action",
+                    target="choose_dataset",
+                    title="选择数据集根目录…",
+                    group="工作台",
+                    description="选择项目数据集目录并自动识别常见子目录",
+                    keywords=("数据集", "目录", "dataset", "folder"),
+                ),
+            ),
+            parent=self,
+        )
+        self.command_palette.entry_selected.connect(self._on_command_selected)
         self._apply_layout(self._workbench_state.layout)
         return root
+
+    def _install_shortcuts(self) -> None:
+        self._global_shortcuts: list[QShortcut] = []
+        bindings = (
+            ("Ctrl+K", self.open_command_palette),
+            ("Ctrl+B", self._toggle_navigation),
+            ("Ctrl+,", self._toggle_inspector),
+        )
+        for sequence, handler in bindings:
+            shortcut = QShortcut(QKeySequence(sequence), self)
+            shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+            shortcut.activated.connect(handler)
+            self._global_shortcuts.append(shortcut)
+
+    def open_command_palette(self) -> None:
+        self.command_palette.open_palette()
+
+    def _on_command_selected(self, kind: str, target: str) -> None:
+        if kind == "capability":
+            self.navigate(target)
+            return
+        if target == "toggle_inspector":
+            self._toggle_inspector()
+        elif target == "toggle_navigation":
+            self._toggle_navigation()
+        elif target == "choose_dataset":
+            self._choose_dataset()
+
+    def _open_inspector_dataset(self) -> None:
+        if not self._workbench_state.inspector_open:
+            self._toggle_inspector()
+        self.inspector.dataset_edit.setFocus()
+        self.inspector.dataset_edit.selectAll()
+
+    def _toggle_navigation(self) -> None:
+        self._dispatch_workbench(WorkbenchEvent(WorkbenchEventKind.NAVIGATION_TOGGLED))
 
     def navigate(self, key: str) -> None:
         capability = self.catalog.find(key)
@@ -231,8 +312,8 @@ class ToolboxWindow(QMainWindow):
 
     def _ensure_capability_widget(self, capability: Capability) -> QWidget:
         cache_key = capability.cache_key
-        if cache_key in self._stack_indexes:
-            return self.stack.widget(self._stack_indexes[cache_key])
+        if cache_key in self._stack_widgets:
+            return self._stack_widgets[cache_key]
         if capability.page_factory is not None:
             widget = capability.page_factory(self._runtime, self.stack)
             self._native_widgets[capability.key] = widget
@@ -242,7 +323,8 @@ class ToolboxWindow(QMainWindow):
                 raise KeyError(f"No workspace adapter for capability: {capability.key}")
             widget = adapter.create(self.stack, self.context, self.page_router)
             self._workspace_widgets[adapter.key] = widget
-        self._stack_indexes[cache_key] = self.stack.addWidget(widget)
+        self.stack.addWidget(widget)
+        self._stack_widgets[cache_key] = widget
         return widget
 
     def _return_to_workspace(self, key: str) -> None:
@@ -299,16 +381,31 @@ class ToolboxWindow(QMainWindow):
             elif intent.kind is WorkbenchIntentKind.UPDATE_ACTIVITY_HEADER:
                 self.activity_host.header.setVisible(bool(intent.value))
             elif intent.kind is WorkbenchIntentKind.UPDATE_INSPECTOR:
-                self.inspector.setVisible(bool(intent.value))
+                opened = bool(intent.value)
+                self.inspector.setVisible(opened)
+                self.project_header.set_inspector_open(opened)
             elif intent.kind is WorkbenchIntentKind.UPDATE_LAYOUT:
                 self._apply_layout(intent.value)
             elif intent.kind is WorkbenchIntentKind.UPDATE_TASK_SUMMARY:
                 self.task_status_strip.apply_presentations(self.task_center.presentations)
 
     def _apply_layout(self, presentation) -> None:
+        self.navigation.set_collapse_enabled(self._workbench_state.viewport_width >= 1180)
         self.navigation.set_compact(presentation.navigation_compact)
         self.activity_host.apply_layout(presentation)
         self.inspector.apply_layout(presentation)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            if self._workbench_state.inspector_open:
+                self._close_inspector()
+                event.accept()
+                return
+            if self.page_router.depth > 0:
+                self.page_router.close_current()
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)

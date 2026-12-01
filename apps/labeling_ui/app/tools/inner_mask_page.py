@@ -7,14 +7,16 @@ import cv2
 import numpy as np
 from PySide6.QtWidgets import (
     QFileDialog,
+    QHBoxLayout,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
 )
 
 from apps.data_tools.processing.image_io import read_image
 from ..preview_widget import ZoomableLabel, cv2_to_qpixmap
-from cosmos_toolbox.ui import ActionBar, PageScaffold, PathField, SectionSurface, StatusBanner
+from cosmos_toolbox.ui import ActionBar, PageScaffold, PathField, SectionSurface, StatusBanner, StatusTone
 from .base import BaseToolPage, set_primary
 
 
@@ -51,22 +53,25 @@ class InnerMaskPage(BaseToolPage):
         image_field = PathField("图片", placeholder="选择图片文件", browse_text="选择图片")
         image_field.browse_requested.connect(self._pick_image)
         self._image_entry = image_field.line_edit
-        controls_lay.addWidget(image_field)
-        btn_load = QPushButton("加载")
-        btn_load.setAccessibleName("加载图片")
-        set_primary(btn_load)
-        btn_load.clicked.connect(self._load_image)
-        controls_lay.addWidget(btn_load)
 
         output_field = PathField("输出", placeholder="选择 mask 输出路径", browse_text="保存到")
         output_field.browse_requested.connect(self._pick_output)
         self._output_entry = output_field.line_edit
-        controls_lay.addWidget(output_field)
+
+        path_row = QHBoxLayout()
+        path_row.setSpacing(12)
+        path_row.addWidget(image_field, 1)
+        path_row.addWidget(output_field, 1)
+        controls_lay.addLayout(path_row)
 
         button_row = ActionBar()
+        btn_load = QPushButton("加载")
+        btn_load.setAccessibleName("加载图片")
+        btn_load.clicked.connect(self._load_image)
+        button_row.add_widget(btn_load)
+
         btn_draw = QPushButton("开始绘制内侧")
         btn_draw.setAccessibleName("开始绘制内侧区域")
-        set_primary(btn_draw)
         btn_draw.clicked.connect(self._start_draw)
         button_row.add_widget(btn_draw)
         btn_undo = QPushButton("撤销上一个")
@@ -92,7 +97,8 @@ class InnerMaskPage(BaseToolPage):
         preview_card = SectionSurface("预览与绘制", "左键逐点绘制，双击或点击起点闭合；可连续绘制多个内侧区域。")
         preview_lay = preview_card.body_layout
         self._preview = ZoomableLabel()
-        self._preview.setMinimumHeight(280)
+        self._preview.setMinimumHeight(360)
+        self._preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._preview.setAccessibleName("内侧区域绘制画布")
         self._preview.polygonClosed.connect(self._on_polygon_closed)
         preview_lay.addWidget(self._preview, 1)
@@ -131,13 +137,19 @@ class InnerMaskPage(BaseToolPage):
         except Exception as exc:
             QMessageBox.critical(self, "加载失败", str(exc))
             return
+        if image is None:
+            QMessageBox.warning(self, "加载失败", f"无法读取图片：{path}")
+            return
 
+        path = path.resolve()
+        if path != self._image_path:
+            self._preview.clear_polygon()
         self._image_path = path
         self._image = image
         self._preview.set_pixmap(cv2_to_qpixmap(image))
         self._preview.polygon_mode = True
         h, w = image.shape[:2]
-        self._status.setText(f"已加载 {path.name}，尺寸 {w} x {h}。")
+        self._status_banner.set_status(f"已加载 {path.name}，尺寸 {w} x {h}。", StatusTone.SUCCESS)
 
     def _start_draw(self) -> None:
         if self._image is None:
@@ -145,7 +157,7 @@ class InnerMaskPage(BaseToolPage):
             return
         if not self._preview.polygon_mode:
             self._preview.polygon_mode = True
-        self._status.setText("绘制模式已开启。")
+        self._status_banner.set_status("绘制模式已开启。", StatusTone.INFO)
 
     def _undo_polygon(self) -> None:
         self._preview.remove_last_polygon()
@@ -160,7 +172,7 @@ class InnerMaskPage(BaseToolPage):
 
     def _update_count(self) -> None:
         count = len(self._preview._polygons_list)
-        self._status.setText(f"当前内侧区域：{count} 个。")
+        self._status_banner.set_status(f"当前内侧区域：{count} 个。", StatusTone.NEUTRAL)
 
     def _save_mask(self) -> None:
         if self._image is None:
@@ -191,6 +203,6 @@ class InnerMaskPage(BaseToolPage):
             QMessageBox.critical(self, "保存失败", str(exc))
             return
 
-        self._status.setText(f"已保存：{output}")
+        self._status_banner.set_status(f"已保存：{output}", StatusTone.SUCCESS)
         if hasattr(self._mw, "show_status"):
             self._mw.show_status("内侧 mask 已保存")

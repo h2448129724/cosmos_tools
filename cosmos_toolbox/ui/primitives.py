@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QDragEnterEvent, QDragLeaveEvent, QDropEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -100,6 +104,8 @@ class FlowLayout(QLayout):
         x = effective.x()
         y = effective.y()
         line_height = 0
+        rows: list[tuple[int, int, list[tuple[QLayoutItem, int, QSize]]]] = []
+        current_row: list[tuple[QLayoutItem, int, QSize]] = []
         for item in self._items:
             widget = item.widget()
             # Skip only explicitly hidden widgets.  ``isVisible()`` is False for
@@ -111,14 +117,22 @@ class FlowLayout(QLayout):
             hint = item.sizeHint()
             next_x = x + hint.width() + self._h_spacing
             if x > effective.x() and next_x - self._h_spacing > effective.right() + 1:
+                rows.append((y, line_height, current_row))
+                current_row = []
                 x = effective.x()
                 y += line_height + self._v_spacing
                 next_x = x + hint.width() + self._h_spacing
                 line_height = 0
-            if not test_only:
-                item.setGeometry(QRect(QPoint(x, y), hint))
+            current_row.append((item, x, hint))
             x = next_x
             line_height = max(line_height, hint.height())
+        if current_row:
+            rows.append((y, line_height, current_row))
+        if not test_only:
+            for row_y, row_height, row_items in rows:
+                for item, item_x, hint in row_items:
+                    centered_y = row_y + max(0, (row_height - hint.height()) // 2)
+                    item.setGeometry(QRect(QPoint(item_x, centered_y), hint))
         return y + line_height - rect.y() + margins.bottom()
 
 
@@ -192,9 +206,59 @@ class SectionSurface(QFrame):
         layout.addWidget(self.body)
 
 
+class _DropPathLineEdit(QLineEdit):
+    """QLineEdit accepting local file/folder drag-and-drop with hover feedback."""
+
+    path_dropped = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None, *, directories_only: bool = False) -> None:
+        super().__init__(parent)
+        self._directories_only = directories_only
+        self.setAcceptDrops(True)
+
+    def _first_local_path(self, mime_data) -> str:
+        if mime_data is None or not mime_data.hasUrls():
+            return ""
+        for url in mime_data.urls():
+            if url.isLocalFile():
+                local = url.toLocalFile()
+                if local and (not self._directories_only or Path(local).is_dir()):
+                    return local
+        return ""
+
+    def _set_drag_active(self, active: bool) -> None:
+        if bool(self.property("dragActive")) == active:
+            return
+        self.setProperty("dragActive", active)
+        _refresh_style(self)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802 - Qt interface
+        if self.isEnabled() and not self.isReadOnly() and self._first_local_path(event.mimeData()):
+            event.acceptProposedAction()
+            self._set_drag_active(True)
+            return
+        super().dragEnterEvent(event)
+
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # noqa: N802 - Qt interface
+        self._set_drag_active(False)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802 - Qt interface
+        self._set_drag_active(False)
+        local = self._first_local_path(event.mimeData())
+        if local and self.isEnabled() and not self.isReadOnly():
+            self.setText(local)
+            self.path_dropped.emit(local)
+            self.editingFinished.emit()
+            event.acceptProposedAction()
+            return
+        super().dropEvent(event)
+
+
 class PathField(QWidget):
     browse_requested = Signal()
     open_requested = Signal()
+    path_dropped = Signal(str)
 
     def __init__(
         self,
@@ -203,6 +267,9 @@ class PathField(QWidget):
         placeholder: str = "",
         browse_text: str = "选择",
         show_open: bool = False,
+        accept_drops: bool = True,
+        directories_only: bool = False,
+        clear_button: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -217,9 +284,12 @@ class PathField(QWidget):
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
-        self.line_edit = QLineEdit()
+        self.line_edit = _DropPathLineEdit(directories_only=directories_only)
+        self.line_edit.setAcceptDrops(accept_drops)
+        self.line_edit.setClearButtonEnabled(clear_button)
         self.line_edit.setPlaceholderText(placeholder)
         self.line_edit.setAccessibleName(label)
+        self.line_edit.path_dropped.connect(self.path_dropped)
         row.addWidget(self.line_edit, 1)
         self.browse_button = QPushButton(browse_text)
         self.browse_button.setProperty("buttonRole", "secondary")
@@ -356,6 +426,9 @@ class CollapsibleLogPanel(SectionSurface):
         super().__init__(parent=parent)
         self.header.setVisible(True)
         header_layout = self.header.layout()
+        header_row = QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(6)
         self.toggle = QToolButton()
         self.toggle.setText(title)
         self.toggle.setCheckable(True)
@@ -363,18 +436,40 @@ class CollapsibleLogPanel(SectionSurface):
         self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
         self.toggle.setAccessibleName(f"{title}展开状态")
-        header_layout.addWidget(self.toggle)
+        header_row.addWidget(self.toggle)
+        header_row.addStretch(1)
+        self.copy_button = QPushButton("复制日志")
+        self.copy_button.setProperty("buttonRole", "ghost")
+        self.copy_button.setProperty("compact", True)
+        self.copy_button.setAccessibleName(f"复制{title}")
+        self.copy_button.setToolTip("复制全部日志内容到剪贴板")
+        self.copy_button.clicked.connect(self._copy_logs)
+        header_row.addWidget(self.copy_button)
+        header_layout.addLayout(header_row)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setProperty("uiRole", "logViewer")
         self.log.setAccessibleName(title)
         self.body_layout.addWidget(self.log)
         self.body.setVisible(expanded)
+        self.copy_button.setVisible(expanded)
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.timeout.connect(lambda: self.copy_button.setText("复制日志"))
         self.toggle.toggled.connect(self._set_expanded)
 
     def _set_expanded(self, expanded: bool) -> None:
         self.body.setVisible(expanded)
+        self.copy_button.setVisible(expanded)
         self.toggle.setArrowType(Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow)
+
+    def _copy_logs(self) -> None:
+        text = self.log.toPlainText() if self.log is not None else ""
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(text)
+        self.copy_button.setText("已复制" if text else "暂无日志")
+        self._copy_reset_timer.start(1400)
 
 
 class PageScaffold(QWidget):

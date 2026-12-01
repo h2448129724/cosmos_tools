@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -38,7 +39,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..annotation.canvas import AnnotationCanvas
-from ..annotation.document import AnnotationDocument
+from ..annotation.document import AnnotationDocument, ImageSize
 from ..annotation.layer_panel import LayerVisibilityPanel
 from ..tools.base import set_primary
 from .model import (
@@ -66,6 +67,8 @@ def read_image_bgr(path: Path) -> np.ndarray:
 class ReviewCanvas(AnnotationCanvas):
     """Annotation canvas sized for an embedded workspace rather than a dialog."""
 
+    zoomChanged = Signal(float)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumSize(320, 240)
@@ -78,14 +81,30 @@ class ReviewCanvas(AnnotationCanvas):
         super().set_image(image_or_document, image_path=document.image_path)
         super().set_document(document)
 
+    def fit_view(self) -> None:
+        super().fit_view()
+        self.zoomChanged.emit(self.scale)
+
     def change_zoom(self, delta_steps: float) -> None:
         self.scale = float(np.clip(self.scale * (1.15**delta_steps), 0.05, 20.0))
+        self.zoomChanged.emit(self.scale)
         self.update()
 
     def wheelEvent(self, event) -> None:
         if self.image_qimage is None:
             return
-        self.change_zoom(1.0 if event.angleDelta().y() > 0 else -1.0)
+        old_scale = self.scale
+        factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
+        new_scale = float(np.clip(old_scale * factor, 0.05, 20.0))
+        if abs(new_scale - old_scale) < 1e-6:
+            event.accept()
+            return
+        image_x, image_y = self._canvas_to_image(event.position().toPoint())
+        self.scale = new_scale
+        self.pan_x = image_x - event.position().x() / max(self.scale, 1e-6)
+        self.pan_y = image_y - event.position().y() / max(self.scale, 1e-6)
+        self.zoomChanged.emit(self.scale)
+        self.update()
         event.accept()
 
 
@@ -113,6 +132,7 @@ class DatasetReviewPage(QWidget):
         self._images = bind_cache_to_widget(self, ImagePrefetcher(lambda path: read_image(path, cv2.IMREAD_COLOR)))
         self.spec: ReviewSpec | None = None
         self.trash_dir: Path | None = None
+        self._initial_review_total = 0
         self._build_ui()
         self._connect_signals()
 
@@ -253,6 +273,13 @@ class DatasetReviewPage(QWidget):
         self.lbl_index.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         browser_title_row.addWidget(self.lbl_index, 1)
         browser_layout.addLayout(browser_title_row)
+        self.review_progress = QProgressBar()
+        self.review_progress.setProperty("compact", True)
+        self.review_progress.setTextVisible(False)
+        self.review_progress.setMaximum(1)
+        self.review_progress.setValue(0)
+        self.review_progress.setAccessibleName("审阅进度")
+        browser_layout.addWidget(self.review_progress)
         self.file_list = QListWidget()
         self.file_list.setAccessibleName("样本文件列表")
         self.file_list.setToolTip("选择样本进行预览；可使用 A/D 切换")
@@ -275,6 +302,15 @@ class DatasetReviewPage(QWidget):
         self.lbl_current_name.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_current_name.setTextInteractionFlags(Qt.TextSelectableByMouse)
         preview_header.addWidget(self.lbl_current_name, 1)
+        self.lbl_zoom_percent = QLabel("100%")
+        self.lbl_zoom_percent.setAccessibleName("缩放比例")
+        self.lbl_zoom_percent.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        preview_header.addWidget(self.lbl_zoom_percent)
+        self.btn_fit_view = QPushButton("适应窗口")
+        self.btn_fit_view.setProperty("compact", True)
+        self.btn_fit_view.setAccessibleName("适应窗口")
+        self.btn_fit_view.setToolTip("将预览缩放为适应窗口大小")
+        preview_header.addWidget(self.btn_fit_view)
         preview_layout.addLayout(preview_header)
         self.canvas = ReviewCanvas()
         self.layer_panel = LayerVisibilityPanel()
@@ -346,10 +382,15 @@ class DatasetReviewPage(QWidget):
             Qt.Key_Z: self.undo_last_decision,
         })
         self.btn_complete.clicked.connect(self.complete_review)
+        self.btn_fit_view.clicked.connect(self.canvas.fit_view)
+        self.canvas.zoomChanged.connect(self._update_zoom_label)
         self._sync_mode_ui()
 
     def _current_mode(self) -> str:
         return str(self.combo_mode.currentData() or "unlabeled")
+
+    def _update_zoom_label(self, scale: float) -> None:
+        self.lbl_zoom_percent.setText(f"{round(scale * 100)}%")
 
     def _sync_mode_ui(self) -> None:
         self.edit_label_dir.setPlaceholderText(
@@ -410,6 +451,7 @@ class DatasetReviewPage(QWidget):
             return
         self.spec = spec
         self._session = begin_review(collect_review_items(spec))
+        self._initial_review_total = len(self._session.items)
         self._undo_stack.clear()
         self.btn_undo.setEnabled(False)
         self.current_item = None
@@ -446,6 +488,9 @@ class DatasetReviewPage(QWidget):
             document = self.preview_adapter.load(item.image_path, item.annotation_path, image)
             summary = self.preview_adapter.summarize(document)
         except Exception as exc:
+            self._clear_preview()
+            self._refresh_counts()
+            self.status_label.setText(f"加载失败: {item.image_path.name}")
             QMessageBox.critical(self, "加载失败", str(exc))
             return
         self._session = selected
@@ -476,29 +521,47 @@ class DatasetReviewPage(QWidget):
         self.review_summary.setText(
             f"{annotation_text}  ·  保留 {self.accepted_count}  ·  移除 {self.removed_count}"
         )
+        self._refresh_review_progress()
 
-    def _show_after_removal(self, index: int, message: str) -> None:
+    def _refresh_review_progress(self) -> None:
+        initial = self._initial_review_total
+        decided = self.accepted_count + self.removed_count
+        if initial <= 0:
+            self.review_progress.setMaximum(1)
+            self.review_progress.setValue(0)
+            self.review_progress.setToolTip("审阅进度：0 / 0")
+            return
+        self.review_progress.setMaximum(initial)
+        self.review_progress.setValue(min(decided, initial))
+        self.review_progress.setToolTip(f"已处理 {decided} / {initial}（保留 {self.accepted_count}，移除 {self.removed_count}）")
+
+    def _show_after_removal(self, index: int, message: str, *, tone: str = "neutral") -> None:
         if not self.items:
             self._clear_preview()
-            self.status_label.setText(f"{message} 当前没有剩余样本。")
+            self.status_banner.set_status(f"{message} 当前没有剩余样本。", tone)
             self._refresh_counts()
             return
         self.jump_to_index(min(index, len(self.items) - 1))
-        self.status_label.setText(message)
+        self.status_banner.set_status(message, tone)
 
     def _clear_preview(self) -> None:
         self._session = clear_review_selection(self._session)
         self.current_item = None
+        self.file_list.blockSignals(True)
+        self.file_list.setCurrentRow(-1)
+        self.file_list.blockSignals(False)
         self.lbl_current_name.setText("未加载图片")
         self.lbl_label_state.setText("无")
         self.lbl_point_count.setText("0")
         self.lbl_edge_count.setText("0")
         self.canvas.image_bgr = None
         self.canvas.image_qimage = None
-        self.canvas.update()
+        self.canvas.set_document(AnnotationDocument(image_path="", image_size=ImageSize(width=0, height=0)))
         self.layer_panel.setVisible(False)
 
     def move_current_to_save(self) -> None:
+        if self._session.current_item is None:
+            return
         if self.spec is None or self.spec.accepted_output is None:
             QMessageBox.warning(self, "提示", "请先在数据源设置中选择保留目录。")
             self.source_panel.setVisible(True)
@@ -525,10 +588,11 @@ class DatasetReviewPage(QWidget):
         self._show_after_removal(
             transition.removed_index,
             f"已保留: {', '.join(path.name for path in moved)}",
+            tone="success",
         )
 
     def move_current_to_trash(self) -> None:
-        if self.spec is None:
+        if self.spec is None or self._session.current_item is None:
             return
         if self.trash_dir is None:
             self.trash_dir = make_review_trash_dir(self.spec.trash_root or Path.cwd())
@@ -554,6 +618,7 @@ class DatasetReviewPage(QWidget):
         self._show_after_removal(
             transition.removed_index,
             f"已移除: {', '.join(path.name for path in moved)}",
+            tone="warning",
         )
 
     def _remember_decision(self, transition, moved: tuple[Path, ...], disposition: str) -> None:
@@ -587,7 +652,7 @@ class DatasetReviewPage(QWidget):
         position = self.current_index
         self._session = clear_review_selection(self._session)
         self.jump_to_index(position)
-        self.status_label.setText(f"已撤销：{restored_item.image_path.name}")
+        self.status_banner.set_status(f"已撤销：{restored_item.image_path.name}", "info")
 
     def current_result(self) -> ReviewResult | None:
         spec = self.spec or self._make_spec()

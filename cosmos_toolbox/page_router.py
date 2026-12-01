@@ -34,9 +34,13 @@ class EmbeddedPageHost(QFrame):
         header = QFrame()
         header.setObjectName("embeddedPageHeader")
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setContentsMargins(0, 0, 0, 8)
+        header_layout.setSpacing(12)
         self.back_button = QPushButton("← 返回")
         self.back_button.setObjectName("embeddedBackButton")
+        self.back_button.setProperty("buttonRole", "secondary")
+        self.back_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.back_button.setToolTip("返回上一级页面 (Esc)")
         self.back_button.clicked.connect(self.back_requested)
         header_layout.addWidget(self.back_button)
         text_layout = QVBoxLayout()
@@ -198,12 +202,14 @@ class PageRouter(QObject):
         if not transition.changed:
             return
         self._state = transition.state
+        current = self.stack.currentWidget()
         try:
             self._notify_dialog_finished(entry, result)
         finally:
+            # A callback can navigate while the old dialog host is still mounted.
             self._apply_transition(
                 transition,
-                return_to_source=entry.return_on_close,
+                return_to_source=entry.return_on_close and self.stack.currentWidget() is current,
             )
 
     def _apply_transition(self, transition, *, return_to_source: bool = True) -> None:

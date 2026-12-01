@@ -58,23 +58,18 @@ def make_review_trash_dir(root: Path, namespace: str = "dataset_review") -> Path
     return trash_dir
 
 
-def _resolve_unique_path(
-    destination: Path,
-    source_name: str,
+def _resolve_unique_paths(
+    preferred_paths: tuple[Path, ...],
     *,
     reserved: set[Path] | None = None,
-) -> Path:
+) -> tuple[Path, ...]:
     reserved = reserved or set()
-    candidate = destination / source_name
-    if not candidate.exists() and candidate.resolve() not in reserved:
-        return candidate
-    source = Path(source_name)
+    candidates = preferred_paths
     index = 1
-    while True:
-        candidate = destination / f"{source.stem}_{index}{source.suffix}"
-        if not candidate.exists() and candidate.resolve() not in reserved:
-            return candidate
+    while any(path.exists() or path.is_symlink() or path.resolve() in reserved for path in candidates):
+        candidates = tuple(path.with_name(f"{path.stem}_{index}{path.suffix}") for path in preferred_paths)
         index += 1
+    return candidates
 
 
 def move_file_safe(
@@ -84,41 +79,41 @@ def move_file_safe(
     preferred_name: str | None = None,
 ) -> Path:
     destination.mkdir(parents=True, exist_ok=True)
-    target = _resolve_unique_path(destination, preferred_name or source.name)
+    target, = _resolve_unique_paths((destination / (preferred_name or source.name),))
     if target.resolve() == source.resolve():
-        target = _resolve_unique_path(destination, f"{source.stem}_moved{source.suffix}")
+        target, = _resolve_unique_paths((destination / f"{source.stem}_moved{source.suffix}",))
     shutil.move(str(source), str(target))
     return target
 
 
 def execute_review_intents(intents: tuple[ReviewMoveIntent, ...]) -> tuple[Path, ...]:
-    targets: list[tuple[ReviewMoveIntent, Path]] = []
-    reserved: set[Path] = set()
     for intent in intents:
         if intent.conflict_policy != "rename":
             raise ValueError(
                 f"数据审阅 adapter 不支持重名策略：{intent.conflict_policy}"
             )
-        target = _resolve_unique_path(
-            intent.destination_dir,
-            intent.preferred_name,
-            reserved=reserved,
-        )
-        if target.resolve() == intent.source.resolve():
-            target = _resolve_unique_path(
-                intent.destination_dir,
-                f"{intent.source.stem}_moved{intent.source.suffix}",
-                reserved=reserved,
-            )
-        reserved.add(target.resolve())
-        targets.append((intent, target))
+    preferred = tuple(intent.destination_dir / intent.preferred_name for intent in intents)
+    if len(preferred) == 2 and preferred[0].stem == preferred[1].stem and preferred[0].suffix != preferred[1].suffix:
+        # One suffix must be available in both the image and annotation destinations.
+        targets = _resolve_unique_paths(preferred)
+    else:
+        reserved: set[Path] = set()
+        allocated: list[Path] = []
+        for intent, path in zip(intents, preferred):
+            target, = _resolve_unique_paths((path,), reserved=reserved)
+            if target.resolve() == intent.source.resolve():
+                fallback = intent.destination_dir / f"{intent.source.stem}_moved{intent.source.suffix}"
+                target, = _resolve_unique_paths((fallback,), reserved=reserved)
+            reserved.add(target.resolve())
+            allocated.append(target)
+        targets = tuple(allocated)
 
-    for _intent, target in targets:
+    for target in targets:
         target.parent.mkdir(parents=True, exist_ok=True)
 
     completed: list[tuple[Path, Path]] = []
     try:
-        for intent, target in targets:
+        for intent, target in zip(intents, targets):
             shutil.move(str(intent.source), str(target))
             completed.append((intent.source, target))
     except Exception as exc:
@@ -134,7 +129,7 @@ def execute_review_intents(intents: tuple[ReviewMoveIntent, ...]) -> tuple[Path,
                 f"审阅文件移动失败且回滚不完整: {exc}; " + "; ".join(rollback_errors)
             ) from exc
         raise
-    return tuple(target for _intent, target in targets)
+    return targets
 
 
 def move_review_item(item: ReviewItem, destination: Path) -> tuple[Path, Path | None]:

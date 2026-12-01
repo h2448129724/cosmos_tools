@@ -135,7 +135,7 @@ class SingleCropPage(BaseToolPage):
         left_lay.addLayout(zoom_row)
 
         self._preview = ZoomableLabel()
-        self._preview.setMinimumSize(400, 300)
+        self._preview.setMinimumSize(400, 260)
         self._preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._preview.setAccessibleName("图片预览与 ROI 画布")
         self._preview.setAutoFillBackground(True)
@@ -285,6 +285,11 @@ class SingleCropPage(BaseToolPage):
 
     def _pick_input(self):
         self._pick_dir(self._in_entry)
+
+    def apply_project_context(self, state) -> None:
+        root = str(getattr(state, "image_dir", "") or getattr(state, "dataset_root", "") or "").strip()
+        if root and not self._in_entry.text().strip() and os.path.isdir(root):
+            self._in_entry.setText(root)
 
     def _load_folder(self):
         input_dir = self._in_entry.text().strip()

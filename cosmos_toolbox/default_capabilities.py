@@ -97,6 +97,9 @@ def _create_png_compress_activity(runtime, parent):
     page = PngCompressPage(parent)
     page.task_center = getattr(runtime, 'task_center', None)
     page.protect_window_close(runtime.window)
+    apply_context = getattr(page, "apply_project_context", None)
+    if callable(apply_context):
+        apply_context(runtime.project_context.state)
     return page
 
 
@@ -146,9 +149,13 @@ def _create_labeling_tool_activity(runtime, parent, tool_name: str):
     }
     page = page_types[tool_name](runtime.window, parent)
     page.setProperty("ownsPageHeader", True)
+    state = runtime.project_context.state
     if tool_name == "point_mark":
-        state = runtime.project_context.state
         page.configure_paths(image_dir=state.image_dir or state.dataset_root)
+    else:
+        apply_context = getattr(page, "apply_project_context", None)
+        if callable(apply_context):
+            apply_context(state)
     return page
 
 

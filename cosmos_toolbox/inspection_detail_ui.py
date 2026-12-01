@@ -226,6 +226,8 @@ class InspectionDetailPanel(QWidget):
         self.tree_values = {}
         self.raw.setPlainText(str(raw))
         try:
+            if isinstance(raw, (dict, list)):
+                self.raw.setPlainText(json.dumps(raw, ensure_ascii=False, indent=2))
             result = raw
             for _ in range(3):
                 if isinstance(result, str):
@@ -236,7 +238,6 @@ class InspectionDetailPanel(QWidget):
             self.notice.setText(f"无法解析：{exc}")
             self.tabs.setCurrentIndex(2)
             return
-        self.raw.setPlainText(json.dumps(result, ensure_ascii=False, indent=2))
         rows = quick_rows(result)
         self.summary.setRowCount(len(rows))
         for row_index, values in enumerate(rows):

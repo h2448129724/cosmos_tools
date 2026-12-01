@@ -5,7 +5,8 @@ import os
 import shutil
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, Signal
+from PySide6.QtCore import QSettings, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -161,9 +162,9 @@ class StitchWorkflowPage(BaseToolPage):
         right.setContentsMargins(0, 0, 0, 0)
         right.setSpacing(10)
         right.addWidget(self._build_page_header())
-        self._workflow_status = StatusBanner("就绪", "neutral")
+        self._workflow_status = StatusBanner("就绪", "neutral", parent=self)
         self._workflow_status.setAccessibleName("流程状态")
-        right.addWidget(self._workflow_status)
+        self._workflow_status.hide()
 
         self.step_stack = QStackedWidget()
         for builder in (
@@ -238,11 +239,12 @@ class StitchWorkflowPage(BaseToolPage):
 
     def _refresh_step_summary(self):
         step = STEPS[self.current_step]
-        self._page_title.setText(step.title if step.key != "config" else "数据集初始化")
-        self._page_desc.setText(
-            "选择裁剪图目录和数据集根目录，程序会自动创建子目录并保存配置。"
-            if step.key == "config" else step.desc
-        )
+        if step.key == "config":
+            self._page_title.setText(self._init_title.text())
+            self._page_desc.setText(self._init_desc.text())
+        else:
+            self._page_title.setText(step.title)
+            self._page_desc.setText(step.desc)
         counts = self._path_counts() if step.key == "config" else None
         if counts is not None:
             valid, missing, total = counts
@@ -274,6 +276,8 @@ class StitchWorkflowPage(BaseToolPage):
         """Auto-fill step form entries from config when entering a step."""
         if STEPS[idx].key == "export" and hasattr(self, "_export_panel"):
             panel = self._export_panel
+            if panel.operation_running:
+                return
             panel.edit_image_dir.setText(self._cfg("master_images_dir"))
             panel.edit_annotation_dir.setText(self._cfg("master_annotations_dir"))
             panel.edit_model_a_output_dir.setText(self._cfg("model_a_export_root"))
@@ -409,29 +413,16 @@ class StitchWorkflowPage(BaseToolPage):
         if not hasattr(self, "_preview_entries"):
             return
         dataset_root_text = self._dataset_root_entry.text().strip() if hasattr(self, "_dataset_root_entry") else ""
-        values = {
-            "dataset_root": dataset_root_text,
-            "pending_filter_dir": "",
-            "filtered_keep_dir": "",
-            "master_images_dir": "",
-            "master_annotations_dir": "",
-            "model_a_export_root": "",
-            "model_b_export_root": "",
-        }
+        paths: dict[str, Path] = {}
         if dataset_root_text:
-            paths = self._expected_dataset_paths(Path(dataset_root_text))
-            active_dir = self._resolve_active_image_dir(Path(dataset_root_text), paths)
-            values.update({
-                "pending_filter_dir": str(paths["pending_filter_dir"]),
-                "filtered_keep_dir": str(paths["filtered_keep_dir"]),
-                "master_images_dir": str(active_dir),
-                "master_annotations_dir": str(paths["master_annotations_dir"]),
-                "model_a_export_root": str(paths["model_a_export_root"]),
-                "model_b_export_root": str(paths["model_b_export_root"]),
-            })
+            dataset_root = Path(os.path.normpath(dataset_root_text.replace("\\", os.sep)))
+            paths = self._expected_dataset_paths(dataset_root)
+            paths["master_images_dir"] = self._resolve_active_image_dir(dataset_root, paths)
         for key, entry in self._preview_entries.items():
-            entry.setText(values.get(key, ""))
-            entry.setToolTip(values.get(key, ""))
+            path = paths.get(key)
+            normalized = os.path.normpath(str(path).replace("\\", os.sep)) if path is not None else ""
+            entry.setText(normalized)
+            entry.setToolTip(normalized)
 
     def _move_file_unique(self, source: Path, dest_dir: Path) -> Path:
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -461,18 +452,20 @@ class StitchWorkflowPage(BaseToolPage):
         dataset_root = Path(dataset_root_text)
         paths = self._expected_dataset_paths(dataset_root)
 
-        for path in (
-            dataset_root,
-            *paths.values(),
-        ):
-            path.mkdir(parents=True, exist_ok=True)
-
         image_exts = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff"}
         moved = 0
-        for path in sorted(source_dir.iterdir()):
-            if path.is_file() and path.suffix.lower() in image_exts:
-                self._move_file_unique(path, paths["pending_filter_dir"])
-                moved += 1
+        pending_dir = paths["pending_filter_dir"]
+        try:
+            for path in (dataset_root, *paths.values()):
+                path.mkdir(parents=True, exist_ok=True)
+            if source_dir.resolve() != pending_dir.resolve():
+                for path in sorted(source_dir.iterdir()):
+                    if path.is_file() and path.suffix.lower() in image_exts:
+                        self._move_file_unique(path, pending_dir)
+                        moved += 1
+        except (OSError, RuntimeError) as exc:
+            QMessageBox.warning(self._mw, "初始化失败", f"已转移 {moved} 张图片。\n{exc}")
+            return
 
         self._apply_dataset_root_paths(dataset_root)
         self._sync_form()
@@ -523,10 +516,12 @@ class StitchWorkflowPage(BaseToolPage):
     def _open_path(self, p: str):
         if not p:
             return
-        resolved = Path(p).resolve()
-        if not resolved.exists():
+        try:
+            target = Path(p).resolve()
+            if target.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except Exception:
             return
-        os.startfile(str(resolved))
 
     @staticmethod
     def _set_badge(label: QLabel, text: str, tone: str = "neutral") -> None:
@@ -585,13 +580,10 @@ class StitchWorkflowPage(BaseToolPage):
         status_row.addStretch(1)
         init_lay.addLayout(status_row)
 
-        self._init_title = QLabel("数据集初始化")
-        set_ui_role(self._init_title, "sectionTitle")
-        self._init_desc = QLabel("选择裁剪图目录和数据集根目录，程序会自动创建子目录并保存配置。")
-        self._init_desc.setWordWrap(True)
-        set_ui_role(self._init_desc, "muted")
-        init_lay.addWidget(self._init_title)
-        init_lay.addWidget(self._init_desc)
+        self._init_title = QLabel(init_card)
+        self._init_desc = QLabel(init_card)
+        self._init_title.hide()
+        self._init_desc.hide()
 
         init_lay.setSpacing(9)
 
@@ -902,8 +894,12 @@ class StitchWorkflowPage(BaseToolPage):
         self._refresh_step_summary()
         # Remember edited export destinations for the next session.
         panel = self._export_panel
-        set_nested(self.config_data, "model_a_export_root", panel.edit_model_a_output_dir.text().strip())
-        set_nested(self.config_data, "model_b_export_root", panel.edit_model_b_output_dir.text().strip())
+        for export_title, key, entry in (
+            ("点数据集导出", "model_a_export_root", panel.edit_model_a_output_dir),
+            ("连边数据集导出", "model_b_export_root", panel.edit_model_b_output_dir),
+        ):
+            output_dir = panel.active_output_dir if title == export_title else ""
+            self._set_cfg_text(key, output_dir or entry.text().strip())
         save_config(self.config_path, self.config_data)
 
 

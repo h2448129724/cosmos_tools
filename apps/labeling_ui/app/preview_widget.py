@@ -34,6 +34,7 @@ class ZoomableLabel(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pixmap = None
+        self._empty_text = "尚未加载图片"
         self._zoom = 1.0
         self._offset_x = 0
         self._offset_y = 0
@@ -96,15 +97,16 @@ class ZoomableLabel(QWidget):
 
     @polygon_mode.setter
     def polygon_mode(self, value):
+        value = bool(value)
+        if value == self._polygon_mode:
+            return
         self._polygon_mode = value
         if value:
             self.setCursor(Qt.CrossCursor)
+            self.update()
         else:
             self.setCursor(Qt.ArrowCursor)
-        self._polygon_image_pts.clear()
-        self._polygon_closed = False
-        self._polygons_list.clear()
-        self.update()
+            self.clear_polygon()
 
     def clear_polygon(self):
         self._polygon_image_pts.clear()
@@ -384,13 +386,24 @@ class ZoomableLabel(QWidget):
         self.zoomChanged.emit(self._zoom)
         self.update()
 
+    def set_empty_text(self, text: str) -> None:
+        self._empty_text = str(text or "")
+        self.update()
+
     # ---- Painting ----
     def paintEvent(self, event):
         super().paintEvent(event)
-        if self._pixmap is None or self._pixmap.isNull():
-            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        if self._pixmap is None or self._pixmap.isNull():
+            rect = QRectF(0.5, 0.5, max(0.0, self.width() - 1.0), max(0.0, self.height() - 1.0))
+            painter.setPen(QPen(QColor("#d5d9de"), 1))
+            painter.setBrush(QBrush(QColor("#f1f3f6")))
+            painter.drawRoundedRect(rect, 4, 4)
+            if self._empty_text:
+                painter.setPen(QColor("#7b838d"))
+                painter.drawText(self.rect(), Qt.AlignCenter, self._empty_text)
+            return
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
         pw = self.width()
         ph = self.height()

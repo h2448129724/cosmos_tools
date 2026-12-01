@@ -12,6 +12,7 @@ calling into this module.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 
 
@@ -35,15 +36,23 @@ class MarkingSnapshot:
         return len(self.points)
 
 
+def _validate_coordinates(x: float, y: float) -> None:
+    # Integers are always finite and may exceed the float range.
+    if any(not isinstance(value, int) and not math.isfinite(value) for value in (x, y)):
+        raise ValueError("坐标必须是有限数字")
+
+
 def normalize_point(x: float, y: float) -> Point:
     """Round a floating coordinate into an integer pixel coordinate."""
 
+    _validate_coordinates(x, y)
     return int(round(x)), int(round(y))
 
 
 def clamp_point(point: Point, width: int, height: int) -> Point:
     """Keep a point inside the source image bounds."""
 
+    _validate_coordinates(*point)
     if width <= 0 or height <= 0:
         return point
     x = max(0, min(int(point[0]), width - 1))
@@ -120,7 +129,8 @@ def parse_export_text(text: str) -> tuple[tuple[Point, ...], str]:
     """Decode an exported two-level list.
 
     Returns ``(points, error)``.  A successful decode carries an empty error
-    message; a failed decode carries the reason and an empty point list.
+    message; a malformed document carries the reason and an empty point list.
+    Non-finite coordinates raise ValueError.
     """
 
     raw = (text or "").strip()

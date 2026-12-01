@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QLabel,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -29,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 from .autosave import AutoSaveStatusController
 from .annotation.editor_shell import AnnotationEditorShell
-from cosmos_toolbox.ui.primitives import ActionBar
+from cosmos_toolbox.ui.primitives import ActionBar, PathField
 from .annotation.adapters.cabf import CabfAnnotationAdapter
 from .annotation.commands import (
     AddPoint,
@@ -55,7 +54,6 @@ from cabf import (
     normalize_edges_for_editor,
     normalize_master_annotation,
     normalize_points_for_editor,
-    read_image_bgr,
     read_json as load_json,
     write_json as save_json,
 )
@@ -68,10 +66,10 @@ DEFAULT_IMAGE_DIR = ""
 DEFAULT_LABEL_DIR = ""
 DEFAULT_OUTPUT_DIR = ""
 MODE_STATUS_STYLES = {
-    "edge": ("当前模式：连边", "background:#fff3cd;color:#856404;border:1px solid #ffe08a;padding:6px;border-radius:4px;"),
-    "add": ("当前模式：新增点", "background:#d1f7d6;color:#176b2c;border:1px solid #8bd8a0;padding:6px;border-radius:4px;"),
-    "move": ("当前模式：移动点", "background:#d8ebff;color:#155a9c;border:1px solid #8ec2ff;padding:6px;border-radius:4px;"),
-    "delete": ("当前模式：删点", "background:#ffe1e1;color:#a12626;border:1px solid #ff9e9e;padding:6px;border-radius:4px;"),
+    "edge": ("当前模式：连边", "info"),
+    "add": ("当前模式：新增点", "success"),
+    "move": ("当前模式：移动点", "warning"),
+    "delete": ("当前模式：删点", "danger"),
 }
 
 
@@ -180,20 +178,28 @@ def extract_editor_state_from_document(document: AnnotationDocument) -> tuple[li
     return payload.get("points", []), payload.get("edges", [])
 
 
-def _merge_annotation_for_editor(base_data: dict, source_data: dict, item: FolderItem) -> dict:
+def _normalize_editor_annotation(data: dict, item: FolderItem, image_size: tuple[int, int]) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("标注内容不是有效 JSON 对象")
+    annotation = make_empty_master_annotation(str(item.image_path), image_size[0], image_size[1], item.stem)
+    annotation.update(data)
+    normalized, _ = normalize_master_annotation(annotation, sample_id=item.stem, image_path=str(item.image_path))
+    if isinstance(annotation.get("shapes"), list):
+        return normalized
+    return annotation | normalized
+
+
+def _merge_annotation_for_editor(
+    base_data: dict, source_data: dict, item: FolderItem, image_size: tuple[int, int]
+) -> dict:
     """Merge source prediction data into an existing output annotation for editing.
 
     Priority:
     - Keep the existing output annotation as the base, so previously corrected points stay intact.
     - If the base has no points or edges, borrow them from the source prediction file.
     """
-    annotation = make_empty_master_annotation(str(item.image_path), 256, 256, item.stem)
-    annotation.update(base_data if isinstance(base_data, dict) else {})
-    annotation, _ = normalize_master_annotation(annotation, sample_id=item.stem, image_path=str(item.image_path))
-
-    source = make_empty_master_annotation(str(item.image_path), 256, 256, item.stem)
-    source.update(source_data if isinstance(source_data, dict) else {})
-    source, _ = normalize_master_annotation(source, sample_id=item.stem, image_path=str(item.image_path))
+    annotation = _normalize_editor_annotation(base_data, item, image_size)
+    source = _normalize_editor_annotation(source_data, item, image_size)
 
     if not annotation.get("points") and source.get("points"):
         annotation["points"] = list(source.get("points", []))
@@ -261,18 +267,22 @@ class EdgeAnnotationCanvas(QWidget):
         self._overlay_visible = True
         self._visible_layer_keys: set[str] = {"points", "edges"}
 
-    def set_image(self, image_bgr: np.ndarray, image_path: str = ""):
+    def set_image(self, image_bgr: np.ndarray | None, image_path: str = ""):
         self.image_bgr = image_bgr
-        self.image_qimage = bgr_to_qimage(image_bgr)
+        self.image_qimage = bgr_to_qimage(image_bgr) if image_bgr is not None else None
         self.image_path = image_path
         self.points = []
         self.edges = []
         self.selected_point_id = None
         self.pending_start_id = None
+        self._pan_anchor = None
+        self._drag_point_id = None
         self.fit_view()
+        self.pointSelectionChanged.emit(None)
         self.pointCountChanged.emit(0)
         self.edgeCountChanged.emit(0)
         self.pendingChanged.emit(None)
+        self.update()
 
     def set_points(self, points: list[dict]):
         self.points = normalize_points(points)
@@ -654,6 +664,7 @@ class StitchGraphEditorDialog(QDialog):
         self.current_annotation: Optional[dict] = None
         self.current_document: Optional[AnnotationDocument] = None
         self.current_output_path: Optional[Path] = None
+        self._load_worker = None
         self._has_unsaved_changes = False
         self._images = bind_cache_to_widget(self, ImagePrefetcher(lambda path: read_image(path, cv2.IMREAD_COLOR)))
 
@@ -705,12 +716,21 @@ class StitchGraphEditorDialog(QDialog):
 
         folder_box = QFrame()
         folder_layout = QFormLayout(folder_box)
-        self.edit_src_dir = QLineEdit(DEFAULT_IMAGE_DIR)
-        self.edit_label_dir = QLineEdit(DEFAULT_LABEL_DIR)
-        self.edit_output_dir = QLineEdit(DEFAULT_OUTPUT_DIR)
-        folder_layout.addRow("图片文件夹", self.edit_src_dir)
-        folder_layout.addRow("标签文件夹", self.edit_label_dir)
-        folder_layout.addRow("输出文件夹", self.edit_output_dir)
+        src_field = PathField("图片文件夹", browse_text="浏览", clear_button=False)
+        label_field = PathField("标签文件夹", browse_text="浏览", clear_button=False)
+        output_field = PathField("输出文件夹", browse_text="浏览", clear_button=False)
+        for field, default in (
+            (src_field, DEFAULT_IMAGE_DIR),
+            (label_field, DEFAULT_LABEL_DIR),
+            (output_field, DEFAULT_OUTPUT_DIR),
+        ):
+            field.setText(default)
+            field.browse_button.setProperty("compact", True)
+            field.browse_button.setToolTip(field.browse_button.accessibleName())
+            folder_layout.addRow(field)
+        self.edit_src_dir, self.btn_choose_src = src_field.line_edit, src_field.browse_button
+        self.edit_label_dir, self.btn_choose_label = label_field.line_edit, label_field.browse_button
+        self.edit_output_dir, self.btn_choose_out = output_field.line_edit, output_field.browse_button
         self.check_overwrite_source = QCheckBox("直接覆盖原标签：关")
         self.check_overwrite_source.setAccessibleName("直接覆盖原标签")
         self.check_overwrite_source.setToolTip("保存时直接写回原标签文件；关闭后写入输出文件夹")
@@ -719,13 +739,10 @@ class StitchGraphEditorDialog(QDialog):
         folder_layout.addRow("保存方式", self.check_overwrite_source)
         self.editor_shell.add_sidebar_section(folder_box, "数据与保存")
 
-        self.btn_choose_src = QPushButton("图片…")
-        self.btn_choose_src.setToolTip("选择图片文件夹")
-        self.btn_choose_label = QPushButton("标签…")
-        self.btn_choose_label.setToolTip("选择标签文件夹")
-        self.btn_choose_out = QPushButton("输出…")
-        self.btn_choose_out.setToolTip("选择输出文件夹")
-        self.editor_shell.add_sidebar(ActionBar((self.btn_choose_src, self.btn_choose_label, self.btn_choose_out)))
+        # Preserve the tab sequence across directory inputs and browse buttons.
+        QWidget.setTabOrder(self.edit_src_dir, self.edit_label_dir)
+        QWidget.setTabOrder(self.edit_label_dir, self.edit_output_dir)
+        QWidget.setTabOrder(self.edit_output_dir, self.check_overwrite_source)
 
         self.btn_open_folder = QPushButton("加载")
         self.btn_open_folder.setAccessibleName("加载标注数据文件夹")
@@ -749,7 +766,6 @@ class StitchGraphEditorDialog(QDialog):
         nav_layout.addRow("连边数", self.lbl_edge_count)
         nav_layout.addRow("选中点", self.lbl_selected)
         nav_layout.addRow("待连起点", self.lbl_pending)
-        self.editor_shell.add_sidebar_section(nav_box, "当前数据")
 
         self.btn_prev = QPushButton("上一张")
         self.btn_next = QPushButton("下一张")
@@ -776,6 +792,7 @@ class StitchGraphEditorDialog(QDialog):
         for btn in (self.btn_mode_edge, self.btn_mode_add, self.btn_mode_move, self.btn_mode_delete):
             btn.setCheckable(True)
         self.editor_shell.add_sidebar(ActionBar((self.btn_mode_edge, self.btn_mode_add, self.btn_mode_move, self.btn_mode_delete)))
+        self.editor_shell.add_sidebar_section(nav_box, "当前数据")
 
         self.file_list = QListWidget()
         self.file_list.setMinimumHeight(140)
@@ -873,9 +890,8 @@ class StitchGraphEditorDialog(QDialog):
         self._apply_mode_status_style(mode)
 
     def _apply_mode_status_style(self, mode: str):
-        text, style = MODE_STATUS_STYLES.get(mode, ("当前模式已切换", ""))
-        self.status_label.setText(text)
-        self.status_label.setStyleSheet(style)
+        text, tone = MODE_STATUS_STYLES.get(mode, ("当前模式已切换", "neutral"))
+        self.editor_shell.set_status(text, tone)
 
     def _set_status_message(self, text: str):
         self.status_label.setText(text)
@@ -890,7 +906,7 @@ class StitchGraphEditorDialog(QDialog):
         if checked:
             self.edit_output_dir.setEnabled(False)
             self.btn_choose_out.setEnabled(False)
-            self._set_status_message("已开启直接覆盖原标签。保存时会写回原始 json 或同目录 json。")
+            self._set_status_message("已开启直接覆盖原标签。新标注将保存到配置的输出或标签文件夹。")
         else:
             self.edit_output_dir.setEnabled(True)
             self.btn_choose_out.setEnabled(True)
@@ -932,6 +948,8 @@ class StitchGraphEditorDialog(QDialog):
             self.open_folder()
 
     def open_folder(self):
+        if self._load_worker is not None:
+            return
         image_folder = Path(self.edit_src_dir.text().strip())
         label_folder_text = self.edit_label_dir.text().strip()
         label_folder = Path(label_folder_text) if label_folder_text else None
@@ -941,6 +959,7 @@ class StitchGraphEditorDialog(QDialog):
         if label_folder is None or not label_folder.exists():
             QMessageBox.warning(self, "提示", "标签文件夹不存在。")
             return
+        self._clear_current_item()
         self.folder_items = collect_folder_items(image_folder, label_folder)
         self.file_list.blockSignals(True)
         self.file_list.clear()
@@ -948,26 +967,27 @@ class StitchGraphEditorDialog(QDialog):
             QListWidgetItem(item.image_path.name, self.file_list)
         self.file_list.blockSignals(False)
         if not self.folder_items:
-            self.current_index = -1
             self.lbl_index.setText("0 / 0")
-            self.lbl_current_name.setText("-")
             self.status_label.setText("该文件夹下没有图片。")
             return
         self.status_label.setText(f"已加载文件夹，共 {len(self.folder_items)} 张图。")
         self.jump_to_index(0)
 
     def _build_output_path(self, item: FolderItem) -> Optional[Path]:
+        out_dir_text = self.edit_output_dir.text().strip()
         if self.check_overwrite_source.isChecked():
             if item.source_json_path is not None:
                 return item.source_json_path
-            return item.image_path.with_suffix(".json")
-        out_dir_text = self.edit_output_dir.text().strip()
+            out_dir_text = out_dir_text or self.edit_label_dir.text().strip()
+            if not out_dir_text:
+                return item.image_path.with_suffix(".json")
         if not out_dir_text:
             return None
         return Path(out_dir_text) / f"{item.stem}.json"
 
-    def _load_annotation_for_item(self, item: FolderItem, image_size: tuple[int, int] | None = None) -> dict:
-        output_path = self._build_output_path(item)
+    def _load_annotation_for_item(
+        self, item: FolderItem, output_path: Path | None, image_size: tuple[int, int]
+    ) -> dict:
         if output_path is not None and output_path.exists():
             data = load_json(output_path)
             if item.source_json_path is not None and item.source_json_path.exists():
@@ -976,76 +996,93 @@ class StitchGraphEditorDialog(QDialog):
                 except Exception:
                     source_data = None
                 if isinstance(data, dict) and isinstance(source_data, dict):
-                    return _merge_annotation_for_editor(data, source_data, item)
+                    return _merge_annotation_for_editor(data, source_data, item, image_size)
 
-            annotation = make_empty_master_annotation(str(item.image_path), 256, 256, item.stem)
-            annotation.update(data if isinstance(data, dict) else {})
-            annotation, _ = normalize_master_annotation(annotation, sample_id=item.stem, image_path=str(item.image_path))
-            return annotation
+            return _normalize_editor_annotation(data, item, image_size)
 
         if item.source_json_path is not None and item.source_json_path.exists():
             data = load_json(item.source_json_path)
-            if isinstance(data, dict) and "points" in data:
-                annotation = make_empty_master_annotation(str(item.image_path), 256, 256, item.stem)
-                annotation.update(data)
-                annotation, _ = normalize_master_annotation(annotation, sample_id=item.stem, image_path=str(item.image_path))
-                return annotation
-            return convert_labelme_json_to_base(item.source_json_path, item.image_path)
+            if isinstance(data, dict) and "points" not in data and isinstance(data.get("shapes"), list):
+                return convert_labelme_json_to_base(item.source_json_path, item.image_path)
+            return _normalize_editor_annotation(data, item, image_size)
 
-        if image_size is None:
-            image = read_image_bgr(item.image_path)
-            image_size = (image.shape[1], image.shape[0])
         return make_empty_master_annotation(str(item.image_path), image_size[0], image_size[1], item.stem)
 
+    def _clear_current_item(self):
+        self.current_index = -1
+        self.current_document = None
+        self.current_annotation = None
+        self.current_output_path = None
+        self._has_unsaved_changes = False
+        self.canvas.set_image(None)
+        self.file_list.blockSignals(True)
+        self.file_list.setCurrentRow(-1)
+        self.file_list.blockSignals(False)
+        self.lbl_current_name.setText("-")
+        self.lbl_index.setText(f"0 / {len(self.folder_items)}")
+        self.save_state.mark_pristine()
+
     def jump_to_index(self, index: int):
-        if not self.folder_items:
+        if not self.folder_items or self._load_worker is not None:
             return
         index = int(np.clip(index, 0, len(self.folder_items) - 1))
         if self.current_index == index and self.current_annotation is not None:
             return
         self.save_current_annotation(silent=True)
-        self.current_index = index
-        self.file_list.blockSignals(True)
-        self.file_list.setCurrentRow(index)
-        self.file_list.blockSignals(False)
+        self._clear_current_item()
         item = self.folder_items[index]
+        output_path = self._build_output_path(item)
+        images = self._images
+        load_annotation = self._load_annotation_for_item
         self.status_label.setText("加载中...")
         self._set_loading(True)
 
         class _LoadWorker(QThread):
-            done = Signal(object, object)
-            error = Signal(str)
-
-            def __init__(self, it, images):
-                super().__init__()
-                self._item = it
-                self._images = images
+            def __init__(self, parent):
+                super().__init__(parent)
+                self.item = item
+                self.index = index
+                self.output_path = output_path
+                self.result = None
+                self.error = ""
 
             def run(self):
                 try:
-                    image = self._images.get(self._item.image_path)
+                    image = images.get(item.image_path)
                     if image is None:
-                        raise FileNotFoundError(f"无法读取图片: {self._item.image_path}")
+                        raise FileNotFoundError(f"无法读取图片: {item.image_path}")
                     # Reuse the decoded size; images without a label used to be decoded twice.
-                    annotation = self._load_annotation_for_item(self._item, (image.shape[1], image.shape[0]))
-                    self.done.emit(image, annotation)
+                    annotation = load_annotation(item, output_path, (image.shape[1], image.shape[0]))
+                    document = build_editor_document_from_payload(annotation, image_path=item.image_path)
+                    points, edges = extract_editor_state_from_document(document)
+                    self.result = image, annotation, document, points, edges
                 except Exception as exc:
-                    self.error.emit(str(exc))
+                    self.error = str(exc)
 
-        w = _LoadWorker(item, self._images)
-        w._load_annotation_for_item = self._load_annotation_for_item
-        w.done.connect(lambda img, ann: self._on_jump_done(img, ann, item, index))
-        w.error.connect(lambda msg: (self._set_loading(False), QMessageBox.critical(self, "加载失败", msg), self.status_label.setText("加载失败")))
-        w.start()
-        self._load_worker = w
+        worker = _LoadWorker(self)
+        worker.finished.connect(self._finish_item_load)
+        self._load_worker = worker
+        worker.start()
 
-    def _on_jump_done(self, image, annotation, item, index):
-        self._set_loading(False)
+    def _finish_item_load(self):
+        worker = self._load_worker
+        self._load_worker = None
+        worker.deleteLater()
+        if worker.result is None:
+            self._set_loading(False)
+            self.status_label.setText("加载失败")
+            QMessageBox.critical(self, "加载失败", worker.error)
+            return
+
+        image, annotation, document, points, edges = worker.result
+        item, index = worker.item, worker.index
+        self.current_index = index
         self.current_annotation = annotation
-        self.current_document = build_editor_document_from_payload(annotation, image_path=item.image_path)
-        points, edges = extract_editor_state_from_document(self.current_document)
-        self.current_output_path = self._build_output_path(item)
-        self._has_unsaved_changes = False
+        self.current_document = document
+        self.current_output_path = worker.output_path
+        self.file_list.blockSignals(True)
+        self.file_list.setCurrentRow(index)
+        self.file_list.blockSignals(False)
         self.canvas.set_image(image, image_path=str(item.image_path))
         self._images.prefetch(neighbours([entry.image_path for entry in self.folder_items], index))
         self.canvas.set_points(points)
@@ -1054,14 +1091,13 @@ class StitchGraphEditorDialog(QDialog):
         self.lbl_index.setText(f"{index + 1} / {len(self.folder_items)}")
         self._apply_mode_status_style(self.canvas.mode)
         self.save_state.mark_pristine("已加载，未修改")
+        self._set_loading(False)
 
     def reload_current_item(self):
         if self.current_index < 0 or not self.folder_items:
             return
         current = self.current_index
-        self.current_annotation = None
-        self.current_document = None
-        self.current_output_path = None
+        self._clear_current_item()
         self.jump_to_index(current)
 
     def _on_point_selection_changed(self, point):
@@ -1074,13 +1110,13 @@ class StitchGraphEditorDialog(QDialog):
         self.lbl_pending.setText("-" if point_id is None else str(point_id))
 
     def _build_current_annotation_payload(self) -> Optional[dict]:
-        if self.current_index < 0 or self.current_index >= len(self.folder_items):
+        if self.current_annotation is None or not 0 <= self.current_index < len(self.folder_items):
             return None
         item = self.folder_items[self.current_index]
         image = self.canvas.image_bgr
         if image is None:
             return None
-        return build_editor_payload_from_state(
+        graph_payload = build_editor_payload_from_state(
             image_path=item.image_path,
             width=int(image.shape[1]),
             height=int(image.shape[0]),
@@ -1089,9 +1125,17 @@ class StitchGraphEditorDialog(QDialog):
             edges=self.canvas.edges,
             origin_json=str(item.source_json_path) if item.source_json_path is not None else None,
         )
+        payload = graph_payload | self.current_annotation
+        payload["points"] = graph_payload["points"]
+        payload["edges"] = graph_payload["edges"]
+        metadata = graph_payload["metadata"] | payload["metadata"]
+        metadata["point_count"] = len(payload["points"])
+        metadata["edge_count"] = len(payload["edges"])
+        payload["metadata"] = metadata
+        return payload
 
     def save_current_annotation(self, silent: bool = True):
-        if self.current_index < 0 or not self.folder_items:
+        if self.current_index < 0 or self.current_annotation is None:
             return False
         output_path = self._build_output_path(self.folder_items[self.current_index])
         if output_path is None:

@@ -6,11 +6,11 @@ an owned worker thread while the page itself only renders immutable results.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QThread, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
@@ -107,10 +107,19 @@ class CabfDatasetExportPanel(QWidget):
         super().__init__(parent)
         self._worker: _DatasetWorker | None = None
         self._active_title = ""
+        self._active_output_dir = ""
         self._busy = False
         self._cancel_requested = False
         self._operation_controls: list[QWidget] = []
         self._setup_ui()
+
+    @property
+    def operation_running(self) -> bool:
+        return self._worker is not None
+
+    @property
+    def active_output_dir(self) -> str:
+        return self._active_output_dir
 
     def _setup_ui(self) -> None:
         shell = QVBoxLayout(self)
@@ -297,22 +306,27 @@ class CabfDatasetExportPanel(QWidget):
         """Compatibility slot for the previous report-path browse button."""
         self._browse_file(self.edit_report_path)
 
-    def _open_directory(self, path: str) -> None:
+    def _open_directory(self, path: str, *, warn_if_missing: bool = True) -> None:
         if not path:
-            QMessageBox.warning(self, "提示", "请先填写输出目录。")
+            if warn_if_missing:
+                QMessageBox.warning(self, "提示", "请先填写输出目录。")
             return
-        folder = Path(path)
-        if not folder.exists():
-            QMessageBox.warning(self, "提示", f"目录不存在: {folder}")
-            return
-        os.startfile(str(folder))
+        self._open_local_path(Path(path), missing_message=f"目录不存在: {path}" if warn_if_missing else "")
 
     def _open_file(self, path: str | Path) -> None:
-        file_path = Path(path)
-        if not file_path.exists():
-            QMessageBox.warning(self, "提示", f"文件不存在: {file_path}")
+        self._open_local_path(Path(path), missing_message=f"文件不存在: {path}")
+
+    def _open_local_path(self, target: Path, *, missing_message: str) -> None:
+        try:
+            target = target.resolve()
+            if target.exists():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+                return
+        except Exception:
+            # A desktop service failure should not interrupt the operation result.
             return
-        os.startfile(str(file_path))
+        if missing_message:
+            QMessageBox.warning(self, "提示", missing_message)
 
     def _append_output(self, text: str) -> None:
         """Append runtime output without hiding the structured result panel."""
@@ -336,12 +350,13 @@ class CabfDatasetExportPanel(QWidget):
         return image_dir, annotation_dir
 
     def _start_operation(self, title: str, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        if self.operation_running:
             return
         self._set_busy(True, f"正在执行{title}…")
         worker = _DatasetWorker(operation, *args, **kwargs, parent=self)
         self._worker = worker
         self._active_title = title
+        self._active_output_dir = kwargs.get("output_dir", "")
         # Connect to bound QObject methods so Qt queues all UI updates onto the
         # dialog thread instead of executing a Python lambda in the worker thread.
         worker.succeeded.connect(self._on_worker_success)
@@ -373,6 +388,7 @@ class CabfDatasetExportPanel(QWidget):
     def _worker_finished(self) -> None:
         worker = self._worker
         self._worker = None
+        self._active_output_dir = ""
         if worker is not None:
             worker.deleteLater()
 
@@ -386,10 +402,13 @@ class CabfDatasetExportPanel(QWidget):
         self._operation_cancelled(self._active_title)
 
     def _operation_succeeded(self, title: str, result: Any) -> None:
+        output_dir = self.active_output_dir
         self._set_busy(False)
         self._cancel_requested = False
         self._render_operation_result(title, result)
         self.operationFinished.emit(title, True)
+        if output_dir:
+            self._open_directory(output_dir, warn_if_missing=False)
 
     def _operation_failed(self, title: str, exc: Exception) -> None:
         self._set_busy(False)
@@ -425,14 +444,6 @@ class CabfDatasetExportPanel(QWidget):
         self._append_output(f"{name}导出完成。")
         self.status_banner.set_status(f"{name}导出完成", StatusTone.SUCCESS)
         self.summary_label.setText(f"{name}导出完成，可打开输出目录查看文件。")
-        # Preserve the previous convenience behavior while keeping it outside
-        # the worker (os.startfile is an imperative shell side effect).
-        output_edit = self.edit_model_a_output_dir if name == "点数据集" else self.edit_model_b_output_dir
-        try:
-            self._open_directory(output_edit.text().strip())
-        except OSError:
-            # Opening a directory is best-effort; the export result remains valid.
-            pass
 
     def _render_validation_result(self, report: dict[str, Any]) -> None:
         report_path = self.edit_report_path.text().strip()

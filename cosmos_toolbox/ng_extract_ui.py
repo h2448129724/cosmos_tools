@@ -7,10 +7,11 @@ single entry and a shared header.
 """
 from __future__ import annotations
 
-from PySide6.QtWidgets import QLabel, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
 from .data_transfer_ui import DataTransferPage
 from .db_ng_ui import DbNgPage
+from .ui.primitives import PageHeader
 
 
 class NgExtractPage(QWidget):
@@ -21,16 +22,14 @@ class NgExtractPage(QWidget):
         self.setProperty("ownsPageHeader", True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        title = QLabel("NG 原图提取")
-        title.setStyleSheet("font-size: 22px; font-weight: 600;")
-        layout.addWidget(title)
-        hint = QLabel(
-            "按 NG 产品记录复制原图。能直接访问数据库和原图时用“数据库”来源（可暂停续跑）；"
-            "只拿到导出的 Excel 时用“Excel”来源，也可以在这里先把数据库导出为 Excel。"
+        layout.setSpacing(8)
+        layout.addWidget(
+            PageHeader(
+                "NG 原图提取",
+                "按 NG 产品记录复制原图。能直接访问数据库和原图时用“数据库”来源（可暂停续跑）；"
+                "只拿到导出的 Excel 时用“Excel”来源，也可以在这里先把数据库导出为 Excel。",
+            )
         )
-        hint.setWordWrap(True)
-        hint.setProperty("uiRole", "muted")
-        layout.addWidget(hint)
 
         self.database_source = DbNgPage(self)
         self.excel_source = DataTransferPage(self)

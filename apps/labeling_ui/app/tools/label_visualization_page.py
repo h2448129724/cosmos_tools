@@ -109,8 +109,6 @@ class LabelVisualizationPage(BaseToolPage):
         self.btn_load = set_primary(QPushButton("加载"))
         self.btn_load.setAccessibleName("加载可视化样本")
         self.btn_load.setToolTip("按当前路径加载图片与标签")
-        button_row.add_widget(self.btn_choose_image)
-        button_row.add_widget(self.btn_choose_label)
         button_row.add_widget(self.btn_load)
         form_layout.addWidget(button_row)
         left_layout.addWidget(form_card)
@@ -132,11 +130,13 @@ class LabelVisualizationPage(BaseToolPage):
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(8)
 
-        layer_card = SectionSurface("图层")
-        layer_layout = layer_card.body_layout
+        self._layer_card = SectionSurface("图层")
+        layer_layout = self._layer_card.body_layout
         self.layer_panel = LayerVisibilityPanel()
         layer_layout.addWidget(self.layer_panel)
-        right_layout.addWidget(layer_card)
+        self._layer_card.setVisible(False)
+        self._layer_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        right_layout.addWidget(self._layer_card)
 
         self.canvas = AnnotationCanvas()
         self.layer_panel.set_canvas(self.canvas)
@@ -151,6 +151,10 @@ class LabelVisualizationPage(BaseToolPage):
         self.btn_load.clicked.connect(self.load_from_entries)
         self.file_list.currentRowChanged.connect(self.show_item)
 
+    def _sync_layer_card(self) -> None:
+        has_layers = bool(self.layer_panel._checkboxes)
+        self._layer_card.setVisible(has_layers)
+
     def choose_image_dir(self) -> None:
         path = QFileDialog.getExistingDirectory(self, "选择图片目录", self.edit_image_dir.text().strip())
         if path:
@@ -161,18 +165,40 @@ class LabelVisualizationPage(BaseToolPage):
         if path:
             self.edit_label_dir.setText(path)
 
+    def apply_project_context(self, state) -> None:
+        image_root = str(getattr(state, "image_dir", "") or getattr(state, "dataset_root", "") or "").strip()
+        label_root = str(getattr(state, "annotation_dir", "") or "").strip()
+        if image_root and not self.edit_image_dir.text().strip() and Path(image_root).is_dir():
+            self.edit_image_dir.setText(image_root)
+        if label_root and not self.edit_label_dir.text().strip() and Path(label_root).is_dir():
+            self.edit_label_dir.setText(label_root)
+
     def load_from_entries(self) -> None:
         image_text = self.edit_image_dir.text().strip()
         label_text = self.edit_label_dir.text().strip()
         if not image_text:
             QMessageBox.warning(self, "提示", "请先选择图片目录。")
             return
-        self.load_paths(Path(image_text), Path(label_text) if label_text else None)
+        image_dir = Path(image_text)
+        if not image_dir.is_dir():
+            self.status_banner.set_status(f"图片目录不存在或不是目录：{image_dir}", "warning")
+            QMessageBox.warning(self, "提示", f"图片目录不存在或不是目录：\n{image_dir}")
+            return
+        label_dir = Path(label_text) if label_text else None
+        if label_dir is not None and not label_dir.is_dir():
+            self.status_banner.set_status(f"标签目录不存在或不是目录：{label_dir}", "warning")
+            QMessageBox.warning(self, "提示", f"标签目录不存在或不是目录：\n{label_dir}")
+            return
+        try:
+            self.load_paths(image_dir, label_dir)
+        except Exception as exc:
+            self.status_banner.set_status(f"加载失败：{exc}", "danger")
+            QMessageBox.warning(self, "加载失败", str(exc))
 
     def load_paths(self, image_dir: Path, label_dir: Path | None = None) -> None:
-        if not image_dir.exists():
+        if not image_dir.is_dir():
             raise FileNotFoundError(f"图片目录不存在: {image_dir}")
-        if label_dir is not None and not label_dir.exists():
+        if label_dir is not None and not label_dir.is_dir():
             raise FileNotFoundError(f"标签目录不存在: {label_dir}")
         self.edit_image_dir.setText(str(image_dir))
         self.edit_label_dir.setText(str(label_dir or ""))
@@ -185,7 +211,13 @@ class LabelVisualizationPage(BaseToolPage):
         self.file_list.blockSignals(False)
         if not self.items:
             self.current_index = -1
-            self.status_label.setText("未找到可视化图片。")
+            self.canvas.image_bgr = None
+            self.canvas.image_qimage = None
+            self.canvas.document.layers = []
+            self.canvas.update()
+            self.layer_panel.rebuild()
+            self._sync_layer_card()
+            self.status_banner.set_status("未找到可视化图片。", "neutral")
             return
         self.file_list.setCurrentRow(0)
         self.show_item(0)
@@ -203,6 +235,7 @@ class LabelVisualizationPage(BaseToolPage):
         self.canvas.set_document(document)
         self.canvas.set_image(image, image_path=str(item.image_path))
         self.layer_panel.rebuild()
+        self._sync_layer_card()
         points = len(document.get_layer("points").shapes) if document.get_layer("points") else 0
         edges = len(document.get_layer("edges").shapes) if document.get_layer("edges") else 0
         roi = len(document.get_layer("roi").shapes) if document.get_layer("roi") else 0

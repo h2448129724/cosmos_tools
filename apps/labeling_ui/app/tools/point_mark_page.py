@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -130,6 +130,7 @@ class PointMarkCanvas(QWidget):
         self._zoom = max(self.MIN_ZOOM, self._zoom)
         self._offset = QPointF()
         self.zoomChanged.emit(self._zoom)
+        self.update()
 
     def zoom_by(self, factor: float) -> None:
         """Zoom around the canvas centre."""
@@ -586,12 +587,16 @@ class PointMarkPage(BaseToolPage):
         path, _ = QFileDialog.getOpenFileName(self, "导入坐标", "", "JSON 文件 (*.json);;所有文件 (*.*)")
         if not path:
             return
+        points: tuple[Point, ...] = ()
         try:
             text = Path(path).read_text(encoding="utf-8")
+            points, error = parse_export_text(text)
+        except UnicodeDecodeError:
+            error = "读取失败：坐标文件必须使用 UTF-8 编码。"
         except OSError as exc:
-            QMessageBox.warning(self, "导入坐标", f"读取失败：{exc}")
-            return
-        points, error = parse_export_text(text)
+            error = f"读取失败：{exc}"
+        except ValueError as exc:
+            error = str(exc)
         if error:
             QMessageBox.warning(self, "导入坐标", error)
             self._status.setText(f"导入失败：{error}")
@@ -615,12 +620,18 @@ class PointMarkPage(BaseToolPage):
     # ---------------------------------------------------------------- refresh
     def _refresh(self) -> None:
         self._canvas.set_points(self._points)
-        self._table.setRowCount(len(self._points))
-        for row, (x, y) in enumerate(self._points):
-            for column, value in enumerate((row + 1, x, y)):
-                item = QTableWidgetItem(str(value))
-                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self._table.setItem(row, column, item)
+        with QSignalBlocker(self._table):
+            self._table.setRowCount(len(self._points))
+            for row, (x, y) in enumerate(self._points):
+                for column, value in enumerate((row + 1, x, y)):
+                    item = QTableWidgetItem(str(value))
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    self._table.setItem(row, column, item)
+            if self._selected_index >= 0:
+                self._table.selectRow(self._selected_index)
+            else:
+                self._table.clearSelection()
+        self._canvas.set_selected_index(self._selected_index)
         self._preview.setPlainText(self._export_text())
         self._count_label.setText(describe_points(self._points))
         self._undo_button.setEnabled(bool(self._history))

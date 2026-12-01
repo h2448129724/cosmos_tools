@@ -7,6 +7,7 @@ import os
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
+    QHBoxLayout,
     QScrollArea,
     QWidget,
     QFileDialog,
@@ -45,6 +46,9 @@ class BatchCropPage(BaseToolPage):
         self._files: list[str] = []
         self._current_file_index = -1
         self._build_ui()
+        context = getattr(main_window, "context", None)
+        if context is not None:
+            self.apply_project_context(context.state)
 
     def _build_ui(self):
         lay = QVBoxLayout(self)
@@ -53,13 +57,19 @@ class BatchCropPage(BaseToolPage):
 
         lay.addWidget(make_page_header("批量裁剪", "框选 ROI 后验证单张，再执行整批输出。"))
         page_layout = lay
-        # The page needs ~1000 px of height; scroll instead of squeezing the
-        # preview and task panels into unreadable slivers on smaller windows.
+        # Keep the preview usable when the panels exceed the window height.
         scroll = QScrollArea()
+        scroll.setObjectName("batchCropScroll")
+        scroll.viewport().setObjectName("batchCropScrollViewport")
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget()
+        content.setObjectName("batchCropScrollContent")
+        scroll.setStyleSheet(
+            "#batchCropScroll, #batchCropScrollViewport, #batchCropScrollContent "
+            "{ background: transparent; }"
+        )
         lay = QVBoxLayout(content)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
@@ -67,22 +77,22 @@ class BatchCropPage(BaseToolPage):
         page_layout.addWidget(scroll, 1)
 
         settings_card = SectionSurface("输入与输出", "选择图片目录和输出位置，然后加载图片。")
-        settings_lay = settings_card.body_layout
+        path_row = QHBoxLayout()
+        path_row.setSpacing(12)
         input_field = PathField("图片目录", placeholder="选择包含图片的目录")
         input_field.browse_requested.connect(self._pick_input)
         self._in_entry = input_field.line_edit
         output_field = PathField("输出目录", placeholder="可选；留空则使用输入目录")
         output_field.browse_requested.connect(lambda: self._pick_dir(self._out_entry))
         self._out_entry = output_field.line_edit
-        settings_lay.addWidget(input_field)
-        settings_lay.addWidget(output_field)
-        settings_actions = ActionBar()
+        path_row.addWidget(input_field, 1)
+        path_row.addWidget(output_field, 1)
         b_load = QPushButton("加载目录")
         b_load.setAccessibleName("加载图片目录")
         b_load.clicked.connect(self._load_first)
         set_primary(b_load)
-        settings_actions.add_widget(b_load)
-        settings_lay.addWidget(settings_actions)
+        path_row.addWidget(b_load, 0, Qt.AlignmentFlag.AlignBottom)
+        settings_card.body_layout.addLayout(path_row)
         lay.addWidget(settings_card)
 
         main_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -92,9 +102,7 @@ class BatchCropPage(BaseToolPage):
         # left: preview-first workspace
         left = SectionSurface("预览与 ROI", "在预览中框选 ROI；已有 ROI 可在框内拖动。")
         left_lay = left.body_layout
-        # Keep the canvas an even width at the desktop breakpoint so image
-        # coordinate rounding remains stable for ROI placement.
-        left_lay.setContentsMargins(17, 18, 18, 18)
+        left_lay.setContentsMargins(0, 4, 0, 0)
         left_lay.setSpacing(10)
 
         self._current_name = QLabel("当前图片：未加载")
@@ -186,7 +194,7 @@ class BatchCropPage(BaseToolPage):
         # right: status + actions + list
         right = SectionSurface("当前任务", "任务状态、文件列表和执行操作。")
         right_lay = right.body_layout
-        right_lay.setContentsMargins(16, 16, 16, 16)
+        right_lay.setContentsMargins(0, 4, 0, 0)
         right_lay.setSpacing(10)
         right.setMinimumWidth(250)
         right.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
@@ -218,8 +226,9 @@ class BatchCropPage(BaseToolPage):
         b_run.clicked.connect(self._run)
         right_lay.addWidget(b_run)
 
-        self._file_list_toggle = QPushButton("图片列表 0/0 v")
+        self._file_list_toggle = QPushButton()
         self._file_list_toggle.setAccessibleName("展开或收起图片列表")
+        self._file_list_toggle.setProperty("buttonRole", "ghost")
         self._file_list_toggle.setCheckable(True)
         self._file_list_toggle.setChecked(True)
         self._file_list_toggle.clicked.connect(self._toggle_file_list)
@@ -242,6 +251,14 @@ class BatchCropPage(BaseToolPage):
         lay.addWidget(make_log_card(self._log))
         self._update_task_panel()
         bind_page_shortcuts(self, {Qt.Key_A: lambda: self._show_offset(-1), Qt.Key_D: lambda: self._show_offset(+1)})
+
+    def apply_project_context(self, state) -> None:
+        if self._in_entry.text().strip():
+            return
+        for path in (state.image_dir, state.dataset_root):
+            if path and os.path.isdir(path):
+                self._in_entry.setText(os.fsdecode(path))
+                return
 
     def _pick_dir(self, entry: QLineEdit):
         d = QFileDialog.getExistingDirectory(self._mw, "选择目录", entry.text() or ".")
@@ -267,7 +284,7 @@ class BatchCropPage(BaseToolPage):
         for path in self._files:
             self._file_list.addItem(os.path.basename(path))
         self._file_list.blockSignals(False)
-        self._file_list_toggle.setText(f"图片列表 1/{len(self._files)} v")
+        self._update_file_list_toggle()
         self._show_file_at(0)
 
     def _show_file_at(self, index: int):
@@ -293,9 +310,6 @@ class BatchCropPage(BaseToolPage):
         self._current_name.setText(f"当前图片：{os.path.basename(path)}")
         self._preview_meta.setText(
             f"当前第 {index + 1} / {len(self._files)} 张，参考尺寸 {self._ref_w} × {self._ref_h}。"
-        )
-        self._file_list_toggle.setText(
-            f"图片列表 {index + 1}/{len(self._files)} {'v' if self._file_list.isVisible() else '>'}"
         )
         self._log.appendPlainText(f"已加载: {os.path.basename(path)} ({self._ref_w}x{self._ref_h})")
         self._summary.setText(
@@ -443,12 +457,16 @@ class BatchCropPage(BaseToolPage):
         self._mw.show_status("批量裁剪完成")
 
     def _toggle_file_list(self):
-        visible = self._file_list_toggle.isChecked()
-        self._file_list.setVisible(visible)
-        prefix = f"图片列表 {max(self._current_file_index + 1, 0)}/{len(self._files)}"
-        self._file_list_toggle.setText(f"{prefix} {'v' if visible else '>'}")
+        self._file_list.setVisible(self._file_list_toggle.isChecked())
+        self._update_file_list_toggle()
+
+    def _update_file_list_toggle(self):
+        indicator = "▾" if self._file_list_toggle.isChecked() else "▸"
+        current = self._file_list.currentRow() + 1
+        self._file_list_toggle.setText(f"{indicator} 图片列表 ({current}/{len(self._files)})")
 
     def _update_task_panel(self, state_text: str | None = None):
+        self._update_file_list_toggle()
         total = len(self._files)
         current = self._current_file_index + 1 if self._current_file_index >= 0 else 0
         self._task_current.setText(f"当前图片：{current} / {total}")
