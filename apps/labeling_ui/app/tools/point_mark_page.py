@@ -34,6 +34,7 @@ from apps.point_marking.point_core import (
     build_snapshot,
     clamp_point,
     describe_points,
+    move_point,
     parse_export_text,
     remove_point,
     render_export_text,
@@ -52,9 +53,12 @@ IMAGE_FILTER = "图片文件 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp);;所
 
 
 class PointMarkCanvas(QWidget):
-    """Canvas that zooms with the wheel and reports left-clicked image points."""
+    """Canvas that reports source coordinates for marking and dragging points."""
 
     pointPicked = Signal(int, int)
+    pointSelected = Signal(int)
+    pointMoved = Signal(int, int, int)
+    pointMoveFinished = Signal(int, int, int)
     pointRemoved = Signal(int)
     cursorMoved = Signal(int, int)
     zoomChanged = Signal(float)
@@ -70,6 +74,8 @@ class PointMarkCanvas(QWidget):
         self._display_ratio = 1.0
         self._points: list[Point] = []
         self._selected_index = -1
+        self._drag_index = -1
+        self._drag_origin: tuple[QPointF, Point] | None = None
         self._zoom = 1.0
         self._offset = QPointF()
         self._pan_origin: QPointF | None = None
@@ -106,6 +112,7 @@ class PointMarkCanvas(QWidget):
         self._display_ratio = display_ratio if display_ratio > 0 else 1.0
         self._points.clear()
         self._selected_index = -1
+        self._reset_point_drag()
         self.fit_to_view()
         self.update()
 
@@ -113,6 +120,8 @@ class PointMarkCanvas(QWidget):
         self._points = list(points)
         if self._selected_index >= len(self._points):
             self._selected_index = -1
+        if self._drag_index >= len(self._points):
+            self._reset_point_drag()
         self.update()
 
     def set_selected_index(self, index: int) -> None:
@@ -164,6 +173,20 @@ class PointMarkCanvas(QWidget):
             return None
         return int(round(display_x * self._display_ratio)), int(round(display_y * self._display_ratio))
 
+    def _screen_to_clamped_source(self, position: QPointF) -> Point | None:
+        if self._pixmap.isNull():
+            return None
+        top_left = self._image_top_left()
+        scale = self._display_ratio / self._zoom
+        x = round((position.x() - top_left.x()) * scale)
+        y = round((position.y() - top_left.y()) * scale)
+        width, height = self._source_size
+        if position.x() >= top_left.x() + self._pixmap.width() * self._zoom:
+            x = width - 1
+        if position.y() >= top_left.y() + self._pixmap.height() * self._zoom:
+            y = height - 1
+        return clamp_point((x, y), width, height)
+
     def _source_to_screen(self, point: Point) -> QPointF:
         top_left = self._image_top_left()
         display_x = point[0] / self._display_ratio
@@ -200,6 +223,24 @@ class PointMarkCanvas(QWidget):
                 best_distance = distance**0.5
                 best_index = index
         return best_index
+
+    def _update_hover_cursor(self, position: QPointF) -> None:
+        if self._point_at(position) >= 0:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _reset_point_drag(self) -> None:
+        if self._drag_index >= 0:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        self._drag_index = -1
+        self._drag_origin = None
+
+    def _drag_point_at(self, position: QPointF) -> Point | None:
+        # Returning to the press position also restores an off-center grab.
+        if self._drag_origin is not None and position == self._drag_origin[0]:
+            return self._drag_origin[1]
+        return self._screen_to_clamped_source(position)
 
     # ----------------------------------------------------------------- events
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt method name
@@ -245,12 +286,21 @@ class PointMarkCanvas(QWidget):
         self._apply_zoom(self._zoom * factor, position.x(), position.y())
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        if self._drag_index >= 0 or self._pan_origin is not None:
+            return
         if event.button() == Qt.MouseButton.MiddleButton:
             self._pan_origin = event.position()
             self._pan_offset = QPointF(self._offset)
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
         if event.button() == Qt.MouseButton.LeftButton:
+            index = self._point_at(event.position())
+            if index >= 0:
+                self._drag_index = index
+                self._drag_origin = event.position(), self._points[index]
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self.pointSelected.emit(index)
+                return
             point = self._screen_to_source(event.position())
             if point is not None:
                 self.pointPicked.emit(point[0], point[1])
@@ -261,18 +311,37 @@ class PointMarkCanvas(QWidget):
                 self.pointRemoved.emit(index)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt method name
+        if self._drag_index >= 0:
+            point = self._drag_point_at(event.position())
+            if point is not None:
+                self.pointMoved.emit(self._drag_index, *point)
+                self.cursorMoved.emit(*point)
+            return
         if self._pan_origin is not None:
             self._offset = self._pan_offset + event.position() - self._pan_origin
             self.update()
             return
+        self._update_hover_cursor(event.position())
         point = self._screen_to_source(event.position())
         if point is not None:
             self.cursorMoved.emit(point[0], point[1])
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt method name
-        if event.button() == Qt.MouseButton.MiddleButton:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_origin is not None:
+            index = self._drag_index
+            _, original = self._drag_origin
+            point = self._drag_point_at(event.position())
+            self._reset_point_drag()
+            if point is not None:
+                if point != self._points[index]:
+                    self.pointMoved.emit(index, *point)
+                    self.cursorMoved.emit(*point)
+                if point != original:
+                    self.pointMoveFinished.emit(index, *point)
+            self._update_hover_cursor(event.position())
+        if event.button() == Qt.MouseButton.MiddleButton and self._pan_origin is not None:
             self._pan_origin = None
-            self.setCursor(Qt.CursorShape.CrossCursor)
+            self._update_hover_cursor(event.position())
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt method name
         super().resizeEvent(event)
@@ -323,6 +392,7 @@ class PointMarkPage(BaseToolPage):
         super().__init__(main_window, parent)
         self._points: tuple[Point, ...] = ()
         self._history: list[tuple[Point, ...]] = []
+        self._points_before_drag: tuple[Point, ...] | None = None
         self._image_path: Path | None = None
         self._project_image_dir: Path | None = None
         self._selected_index = -1
@@ -386,7 +456,7 @@ class PointMarkPage(BaseToolPage):
         canvas_layout.setSpacing(6)
         self._canvas = PointMarkCanvas()
         canvas_layout.addWidget(self._canvas, 1)
-        hint = QLabel("左键标点 · 滚轮缩放 · 中键拖动平移 · 右键删除光标下的点")
+        hint = QLabel("左键空白标点 · 左键拖动已标点 · 滚轮缩放 · 中键平移 · 右键删点")
         hint.setWordWrap(True)
         set_ui_role(hint, "muted")
         canvas_layout.addWidget(hint)
@@ -460,6 +530,9 @@ class PointMarkPage(BaseToolPage):
         self._export_button.clicked.connect(self._export_points)
 
         self._canvas.pointPicked.connect(self._add_point)
+        self._canvas.pointSelected.connect(self._start_point_move)
+        self._canvas.pointMoved.connect(self._move_point)
+        self._canvas.pointMoveFinished.connect(self._finish_point_move)
         self._canvas.pointRemoved.connect(self._remove_point_at)
         self._canvas.imageDropped.connect(self._load_image)
         self._canvas.cursorMoved.connect(self._show_cursor_position)
@@ -500,6 +573,7 @@ class PointMarkPage(BaseToolPage):
         self._image_path = Path(path)
         self._points = ()
         self._history.clear()
+        self._points_before_drag = None
         self._selected_index = -1
         self._canvas.set_image(pixmap, source_size=(width, height), display_ratio=display_ratio)
         self._refresh()
@@ -524,6 +598,28 @@ class PointMarkPage(BaseToolPage):
         self._selected_index = -1
         self._refresh()
 
+    def _start_point_move(self, index: int) -> None:
+        self._points_before_drag = self._points
+        self._table.selectRow(index)
+
+    def _move_point(self, index: int, x: int, y: int) -> None:
+        if self._points_before_drag is None or self._points[index] == (x, y):
+            return
+        self._points = move_point(self._points, index, x, y)
+        self._canvas.set_points(self._points)
+        self._table.item(index, 1).setText(str(x))
+        self._table.item(index, 2).setText(str(y))
+        self._preview.setPlainText(self._export_text())
+        self._count_label.setText(describe_points(self._points))
+
+    def _finish_point_move(self, index: int, x: int, y: int) -> None:
+        if self._points_before_drag is None:
+            return
+        self._history.append(self._points_before_drag)
+        self._points_before_drag = None
+        self._undo_button.setEnabled(True)
+        self._status.setText(f"已移动第 {index + 1} 个点到 ({x}, {y})")
+
     def _delete_selected(self) -> None:
         if self._selected_index < 0:
             self._status.setText("先在列表或画布中选中一个点")
@@ -544,11 +640,13 @@ class PointMarkPage(BaseToolPage):
             self._status.setText("没有可撤销的操作")
             return
         self._points = self._history.pop()
+        self._points_before_drag = None
         self._selected_index = -1
         self._refresh()
         self._status.setText("已撤销上一次标注操作")
 
     def _push_history(self) -> None:
+        self._points_before_drag = None
         self._history.append(self._points)
 
     def _on_selection_changed(self) -> None:
@@ -659,4 +757,5 @@ class PointMarkPage(BaseToolPage):
         super().shutdown()
         self._points = ()
         self._history.clear()
+        self._points_before_drag = None
         self._image_path = None

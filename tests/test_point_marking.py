@@ -154,7 +154,8 @@ def test_page_marks_points_in_click_order_and_exports_two_level_list(app, image_
     page.close()
 
 
-def test_canvas_click_maps_to_source_pixel_and_zoom_works(app, image_path):
+@pytest.fixture
+def canvas_page(app, image_path):
     from apps.labeling_ui.app.tools.point_mark_page import PointMarkPage
 
     page = PointMarkPage(None)
@@ -165,30 +166,104 @@ def test_canvas_click_maps_to_source_pixel_and_zoom_works(app, image_path):
     page._canvas.resize(700, 500)
     page._canvas.fit_to_view()
     app.processEvents()
+    yield page
+    page.close()
 
+
+def test_canvas_click_maps_to_source_pixel_and_zoom_works(canvas_page):
+    page = canvas_page
     canvas = page._canvas
     before = canvas.zoom
-    QTest.mouseMove(canvas, QPoint(200, 150))
-    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(200, 150))
-    assert len(page._points) == 1
-    x, y = page._points[0]
-    assert 0 <= x < 320 and 0 <= y < 240
+    first, second = (30, 20), (100, 90)
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas._source_to_screen(first).toPoint())
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas._source_to_screen(second).toPoint())
+    assert page._points == (first, second)
+    assert page._selected_index == 1
 
-    screen = canvas._source_to_screen((x, y))
-    QTest.mouseClick(
-        canvas,
-        Qt.MouseButton.LeftButton,
-        Qt.KeyboardModifier.NoModifier,
-        QPoint(int(screen.x()), int(screen.y())),
-    )
-    assert len(page._points) == 2
-    assert page._points[1] == (x, y)
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=canvas._source_to_screen(first).toPoint())
+    assert page._points == (first, second)
+    assert page._selected_index == 0
 
     canvas.zoom_by(1.2)
     assert canvas.zoom > before
     canvas.reset_zoom()
     assert canvas.zoom == 1.0
-    page.close()
+
+
+def test_drag_updates_ordered_points_table_and_preview_and_undoes_in_one_step(canvas_page):
+    page = canvas_page
+    canvas = page._canvas
+    original = ((20, 30), (80, 90), (200, 160))
+    for point in original:
+        page._add_point(*point)
+    history_before = page._history.copy()
+    start = canvas._source_to_screen(original[1]).toPoint()
+
+    QTest.mouseMove(canvas, start)
+    assert canvas.cursor().shape() == Qt.CursorShape.OpenHandCursor
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=start)
+    assert canvas.cursor().shape() == Qt.CursorShape.ClosedHandCursor
+
+    for x, y in ((100, 110), (120, 130)):
+        QTest.mouseMove(canvas, canvas._source_to_screen((x, y)).toPoint())
+        assert page._points == (original[0], (x, y), original[2])
+        assert [page._table.item(1, column).text() for column in range(3)] == ["2", str(x), str(y)]
+        assert parse_export_text(page._preview.toPlainText()) == (page._points, "")
+        assert page._selected_index == canvas._selected_index == 1
+        assert [row.row() for row in page._table.selectionModel().selectedRows()] == [1]
+        assert page._history == history_before
+
+    final = (140, 150)
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=canvas._source_to_screen(final).toPoint())
+    assert page._points == (original[0], final, original[2])
+    assert page._table.currentRow() == 1
+    assert canvas.cursor().shape() == Qt.CursorShape.OpenHandCursor
+    assert page._history == [*history_before, original]
+    assert page._status.text() == "已移动第 2 个点到 (140, 150)"
+
+    page._undo_button.click()
+    assert page._points == original
+    assert page._history == history_before
+    assert parse_export_text(page._preview.toPlainText()) == (original, "")
+
+
+def test_drag_clamps_to_image_bounds(canvas_page):
+    page = canvas_page
+    canvas = page._canvas
+    page._add_point(100, 100)
+
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=canvas._source_to_screen((100, 100)).toPoint())
+    QTest.mouseMove(canvas, canvas._source_to_screen((-5, -5)).toPoint())
+    assert page._points == ((0, 0),)
+    assert page._cursor_label.text() == "光标位置 (0, 0)"
+
+    outside = canvas._source_to_screen((325, 245)).toPoint()
+    QTest.mouseMove(canvas, outside)
+    assert page._points == ((319, 239),)
+    assert page._cursor_label.text() == "光标位置 (319, 239)"
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=outside)
+    assert page._points == ((319, 239),)
+
+
+@pytest.mark.parametrize("drag_away", [False, True])
+def test_selecting_point_or_dragging_back_keeps_undo_history(canvas_page, drag_away):
+    page = canvas_page
+    canvas = page._canvas
+    page._add_point(50, 60)
+    page._add_point(180, 190)
+    history_before = page._history.copy()
+    start = canvas._source_to_screen((50, 60)).toPoint() + QPoint(4, 2)
+
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=start)
+    if drag_away:
+        QTest.mouseMove(canvas, canvas._source_to_screen((100, 110)).toPoint())
+        assert page._points[0] == (100, 110)
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=start)
+
+    assert page._selected_index == canvas._selected_index == 0
+    assert [row.row() for row in page._table.selectionModel().selectedRows()] == [0]
+    assert page._points == ((50, 60), (180, 190))
+    assert page._history == history_before
 
 
 def test_right_click_removes_the_point_under_the_cursor(app, image_path):
