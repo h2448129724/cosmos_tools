@@ -24,6 +24,7 @@ EXPECTED_CORE_NAMES = {
     "img_tools.core.fixed_roi",
     "apps.cabf_flow.plan",
     "apps.point_marking.point_core",
+    "apps.point_marking.calibration_core",
 }
 
 

@@ -44,6 +44,7 @@ CORE_MODULES: tuple[CoreModule, ...] = (
     CoreModule("img_tools.core.fixed_roi", "img_tools/core/fixed_roi.py"),
     CoreModule("apps.cabf_flow.plan", "apps/cabf_flow/plan.py"),
     CoreModule("apps.point_marking.point_core", "apps/point_marking/point_core.py"),
+    CoreModule("apps.point_marking.calibration_core", "apps/point_marking/calibration_core.py"),
 )
 
 

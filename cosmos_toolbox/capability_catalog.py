@@ -237,7 +237,7 @@ def plan_default_capabilities(
         (
             "annotation.point_mark",
             "点位标注导出",
-            "在图片上滚轮缩放并按顺序标点，导出二维坐标列表。",
+            "按顺序标注并导出图像坐标，拟合多项式标定，根据残差检查并调整点位。",
             ActivityStage.ANNOTATION,
             "labeling_tool:point_mark",
         ),

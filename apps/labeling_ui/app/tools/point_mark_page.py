@@ -1,26 +1,27 @@
-"""图片点位标注与坐标导出页面。
-
-读入一张图片，滚轮缩放，左键按顺序标点，最后把有序坐标导出成一个二层
-列表。画布只负责把输入事件翻译成图片坐标，坐标顺序和导出格式由
-``apps.point_marking.point_core`` 唯一决定。
-"""
+"""图片点位标注、标定拟合与误差检查页面。"""
 from __future__ import annotations
 
+from math import hypot
 from pathlib import Path
 
 import cv2
 from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QFileDialog,
     QHeaderView,
+    QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSplitter,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -28,6 +29,17 @@ from PySide6.QtWidgets import (
 )
 
 from apps.data_tools.processing.image_io import read_image
+from apps.point_marking.calibration_core import (
+    CalibrationFitResult,
+    Point2D,
+    default_poly_spec,
+    fit_calibration,
+    parse_calibration_input_text,
+    parse_poly_spec_text,
+    parse_reference_point_text,
+    render_calibration_data_py,
+    render_fit_params_json,
+)
 from apps.point_marking.point_core import (
     Point,
     append_point,
@@ -35,11 +47,12 @@ from apps.point_marking.point_core import (
     clamp_point,
     describe_points,
     move_point,
+    normalize_point,
     parse_export_text,
     remove_point,
     render_export_text,
 )
-from cosmos_toolbox.ui.primitives import ActionBar, set_ui_role
+from cosmos_toolbox.ui.primitives import ActionBar, StatusBanner, set_ui_role
 
 from ..preview_widget import cv2_to_qpixmap
 from .base import BaseToolPage, make_card, make_page_header, set_primary
@@ -50,6 +63,7 @@ from .base import BaseToolPage, make_card, make_page_header, set_primary
 MAX_DISPLAY_EDGE = 4096
 
 IMAGE_FILTER = "图片文件 (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp);;所有文件 (*.*)"
+EMPTY_METRICS = "RMSE: — · 中位数: — · 最大误差: —"
 
 
 class PointMarkCanvas(QWidget):
@@ -74,6 +88,8 @@ class PointMarkCanvas(QWidget):
         self._display_ratio = 1.0
         self._points: list[Point] = []
         self._selected_index = -1
+        self._calibration_result: CalibrationFitResult | None = None
+        self._show_calibration_overlay = True
         self._drag_index = -1
         self._drag_origin: tuple[QPointF, Point] | None = None
         self._zoom = 1.0
@@ -112,6 +128,7 @@ class PointMarkCanvas(QWidget):
         self._display_ratio = display_ratio if display_ratio > 0 else 1.0
         self._points.clear()
         self._selected_index = -1
+        self._calibration_result = None
         self._reset_point_drag()
         self.fit_to_view()
         self.update()
@@ -126,6 +143,20 @@ class PointMarkCanvas(QWidget):
 
     def set_selected_index(self, index: int) -> None:
         self._selected_index = index
+        self.update()
+
+    def set_calibration_overlay(self, result: CalibrationFitResult | None, *, visible: bool = True) -> None:
+        self._calibration_result = result
+        self._show_calibration_overlay = visible
+        self.update()
+
+    def focus_point(self, index: int, *, min_zoom: float = 1.5) -> None:
+        if not self.has_image or not 0 <= index < len(self._points):
+            return
+        self._zoom = max(self._zoom, min(self.MAX_ZOOM, min_zoom))
+        center = QPointF(self.width() / 2, self.height() / 2)
+        self._offset += center - self._source_to_screen(self._points[index])
+        self.zoomChanged.emit(self._zoom)
         self.update()
 
     def fit_to_view(self) -> None:
@@ -187,7 +218,7 @@ class PointMarkCanvas(QWidget):
             y = height - 1
         return clamp_point((x, y), width, height)
 
-    def _source_to_screen(self, point: Point) -> QPointF:
+    def _source_to_screen(self, point: Point | Point2D) -> QPointF:
         top_left = self._image_top_left()
         display_x = point[0] / self._display_ratio
         display_y = point[1] / self._display_ratio
@@ -242,6 +273,30 @@ class PointMarkCanvas(QWidget):
             return self._drag_origin[1]
         return self._screen_to_clamped_source(position)
 
+    def _draw_residual_arrows(self, painter: QPainter, result: CalibrationFitResult) -> None:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for index, residual in enumerate(result.residuals):
+            if residual.back_projected_px is None:
+                continue
+            start = self._source_to_screen(self._points[index])
+            target = self._source_to_screen(residual.back_projected_px)
+            delta = target - start
+            distance = hypot(delta.x(), delta.y())
+            bold = index in (self._selected_index, result.worst_index)
+            color = QColor("#9a3412" if bold else "#475569")
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(color)
+            painter.drawEllipse(target, 3 if bold else 2, 3 if bold else 2)
+            if distance >= 3:
+                direction = delta / distance
+                head_length = min(9 if bold else 7, distance)
+                base = target - direction * head_length
+                side = QPointF(-direction.y(), direction.x()) * (head_length * 0.45)
+                painter.setPen(QPen(color, 2 if bold else 1))
+                painter.drawLine(start, target)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawPolygon(QPolygonF([target, base + side, base - side]))
+
     # ----------------------------------------------------------------- events
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt method name
         painter = QPainter(self)
@@ -263,17 +318,52 @@ class PointMarkCanvas(QWidget):
         painter.setPen(QPen(QColor("#c3cad3"), 1))
         painter.drawRect(target)
 
+        result = self._calibration_result
+        if not self._show_calibration_overlay or (
+            result is not None and len(result.residuals) != len(self._points)
+        ):
+            result = None
+        worst_indices = ()
+        low_error = high_error = 0.0
+        if result is not None:
+            self._draw_residual_arrows(painter, result)
+            if result.max_error_mm > 0:
+                worst_indices = result.ranked_indices[:3]
+            low_error = max(result.median_error_mm, 1e-9)
+            high_error = max(result.rmse_mm * 1.5, result.median_error_mm * 2.0, 1e-6)
+
         for index, point in enumerate(self._points):
             screen = self._source_to_screen(point)
-            active = index == self._selected_index
-            color = QColor("#d9480f") if active else QColor("#1f6feb")
+            worst = index in worst_indices
+            error = result.residuals[index].error_mm if result is not None else 0.0
+            if index == self._selected_index:
+                color = QColor("#d9480f")
+            elif result is None:
+                color = QColor("#1f6feb")
+            elif worst or error >= high_error:
+                color = QColor("#dc2626")
+            elif error <= low_error:
+                color = QColor("#15803d")
+            else:
+                color = QColor("#d97706")
             painter.setPen(QPen(color, 2))
             painter.setBrush(QColor(color.red(), color.green(), color.blue(), 60))
             painter.drawEllipse(screen, 6, 6)
             painter.drawLine(int(screen.x()) - 10, int(screen.y()), int(screen.x()) + 10, int(screen.y()))
             painter.drawLine(int(screen.x()), int(screen.y()) - 10, int(screen.x()), int(screen.y()) + 10)
-            painter.setPen(QPen(color))
-            painter.drawText(QPointF(screen.x() + 9, screen.y() - 9), str(index + 1))
+            if worst:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(screen, 10, 10)
+                text = f"#{index + 1} ({error:.2f}mm)"
+                anchor = screen + QPointF(13, -11)
+                badge = QRectF(painter.fontMetrics().boundingRect(text))
+                badge.translate(anchor)
+                painter.fillRect(badge.adjusted(-3, -1, 3, 1), QColor(255, 255, 255, 220))
+                painter.setPen(QColor("#1f2937"))
+                painter.drawText(anchor, text)
+            else:
+                painter.setPen(QPen(color))
+                painter.drawText(screen + QPointF(9, -9), str(index + 1))
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt method name
         if self._pixmap.isNull():
@@ -379,14 +469,14 @@ class PointMarkCanvas(QWidget):
 
 
 class PointMarkPage(BaseToolPage):
-    """Mark ordered points on an image and export the two-level coordinate list."""
+    """Mark ordered points, fit a calibration, and inspect residuals."""
 
     tool_key = "point_mark"
-    tool_title = "点位标注导出"
+    tool_title = "点位标注与标定拟合"
     tool_nav_title = "点位标注"
     tool_icon = "✛"
-    tool_summary = "读取图片，滚轮缩放，左键按顺序标点，导出二维坐标列表。"
-    tool_tags = ("标点", "坐标", "导出", "JSON")
+    tool_summary = "按顺序标点并导出坐标，拟合多项式标定，根据残差调整点位。"
+    tool_tags = ("标点", "坐标", "导出", "JSON", "标定", "多项式", "残差")
 
     def __init__(self, main_window, parent=None):
         super().__init__(main_window, parent)
@@ -396,6 +486,9 @@ class PointMarkPage(BaseToolPage):
         self._image_path: Path | None = None
         self._project_image_dir: Path | None = None
         self._selected_index = -1
+        self._physical_points: tuple[Point2D, ...] = ()
+        self._poly_spec = default_poly_spec()
+        self._fit_result: CalibrationFitResult | None = None
         self._build_ui()
 
     def configure_paths(self, image_dir: str = "") -> None:
@@ -410,12 +503,7 @@ class PointMarkPage(BaseToolPage):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(8)
 
-        layout.addWidget(
-            make_page_header(
-                "点位标注导出",
-                "打开一张图片，滚轮缩放后左键标点；点按标注顺序保存，导出为一个二层坐标列表。",
-            )
-        )
+        layout.addWidget(make_page_header(self.tool_title, self.tool_summary))
 
         self._open_button = QPushButton("打开图片")
         self._fit_button = QPushButton("适配窗口")
@@ -476,6 +564,7 @@ class PointMarkPage(BaseToolPage):
 
         self._connect_actions()
         self._refresh()
+        self._refresh_calibration()
 
     def _build_side_panel(self) -> QWidget:
         panel = make_card()
@@ -492,29 +581,109 @@ class PointMarkPage(BaseToolPage):
         set_ui_role(self._count_label, "muted")
         panel_layout.addWidget(self._count_label)
 
-        self._table = QTableWidget(0, 3)
-        self._table.setHorizontalHeaderLabels(["序号", "X", "Y"])
-        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._table.verticalHeader().setVisible(False)
+        self._side_tabs = QTabWidget()
+        self._side_tabs.addTab(self._build_points_tab(), "点位与导出")
+        self._side_tabs.addTab(self._build_calibration_tab(), "标定拟合")
+        panel_layout.addWidget(self._side_tabs, 1)
+        return panel
+
+    @staticmethod
+    def _make_point_table(headers: list[str]) -> QTableWidget:
+        table = QTableWidget(0, len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        return table
+
+    def _build_points_tab(self) -> QWidget:
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+        self._table = self._make_point_table(["序号", "X", "Y"])
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        panel_layout.addWidget(self._table, 1)
+        layout.addWidget(self._table, 1)
 
         preview_title = QLabel("导出内容（二层列表）")
         set_ui_role(preview_title, "sectionTitle")
-        panel_layout.addWidget(preview_title)
+        layout.addWidget(preview_title)
 
         self._preview = QPlainTextEdit()
         self._preview.setReadOnly(True)
         self._preview.setProperty("uiRole", "logViewer")
-        self._preview.setMinimumHeight(140)
-        panel_layout.addWidget(self._preview)
+        self._preview.setMinimumHeight(100)
+        layout.addWidget(self._preview)
+        return tab
 
-        return panel
+    def _build_calibration_tab(self) -> QWidget:
+        tab = QScrollArea()
+        tab.setWidgetResizable(True)
+        tab.setFrameShape(QScrollArea.Shape.NoFrame)
+        tab.viewport().setAutoFillBackground(False)
+        content = QWidget()
+        content.setAutoFillBackground(False)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
+
+        self._load_cal_data_button = QPushButton("导入标定数据")
+        self._load_poly_button = QPushButton("加载多项式")
+        self._fit_cal_button = set_primary(QPushButton("拟合标定"))
+        self._focus_worst_button = QPushButton("定位最大误差")
+        layout.addWidget(ActionBar([
+            self._load_cal_data_button,
+            self._load_poly_button,
+            self._fit_cal_button,
+            self._focus_worst_button,
+        ]))
+
+        self._cal_data_label = QLabel()
+        self._cal_data_label.setTextFormat(Qt.TextFormat.PlainText)
+        self._cal_data_label.setWordWrap(True)
+        set_ui_role(self._cal_data_label, "muted")
+        layout.addWidget(self._cal_data_label)
+
+        self._cal_metrics_label = QLabel(EMPTY_METRICS)
+        self._cal_metrics_label.setWordWrap(True)
+        set_ui_role(self._cal_metrics_label, "sectionTitle")
+        layout.addWidget(self._cal_metrics_label)
+
+        self._cal_warning_banner = StatusBanner(tone="warning")
+        self._cal_warning_banner.hide()
+        layout.addWidget(self._cal_warning_banner)
+
+        self._show_overlay_checkbox = QCheckBox("显示误差叠加")
+        self._show_overlay_checkbox.setChecked(True)
+        self._auto_refit_checkbox = QCheckBox("改动后自动重拟合")
+        self._auto_refit_checkbox.setChecked(True)
+        layout.addWidget(ActionBar([self._show_overlay_checkbox, self._auto_refit_checkbox]))
+
+        self._error_table = self._make_point_table(["序号", "误差(mm)", "像素", "物理(mm)"])
+        self._error_table.setMinimumHeight(100)
+        header = self._error_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
+        layout.addWidget(self._error_table, 1)
+
+        ref_row = QHBoxLayout()
+        ref_label = QLabel("基准点")
+        self._ref_point_edit = QLineEdit()
+        self._ref_point_edit.setPlaceholderText("可选，如 3369.92, 491.03")
+        ref_label.setBuddy(self._ref_point_edit)
+        ref_row.addWidget(ref_label)
+        ref_row.addWidget(self._ref_point_edit, 1)
+        layout.addLayout(ref_row)
+
+        self._export_fit_params_button = QPushButton("导出 fit_params.json")
+        self._export_cal_data_button = QPushButton("导出 calibration_data.py")
+        layout.addWidget(ActionBar([self._export_fit_params_button, self._export_cal_data_button]))
+        tab.setWidget(content)
+        return tab
 
     def _connect_actions(self) -> None:
         self._open_button.clicked.connect(self._open_image)
@@ -538,6 +707,17 @@ class PointMarkPage(BaseToolPage):
         self._canvas.cursorMoved.connect(self._show_cursor_position)
         self._canvas.zoomChanged.connect(self._show_zoom)
         self._table.itemSelectionChanged.connect(self._on_selection_changed)
+        self._table.cellDoubleClicked.connect(lambda row, _column: self._canvas.focus_point(row))
+
+        self._load_cal_data_button.clicked.connect(self._open_calibration_data)
+        self._load_poly_button.clicked.connect(self._open_poly_spec)
+        self._fit_cal_button.clicked.connect(self.run_calibration_fit)
+        self._focus_worst_button.clicked.connect(self._focus_worst_point)
+        self._show_overlay_checkbox.toggled.connect(self._refresh_calibration_overlay)
+        self._error_table.itemSelectionChanged.connect(self._on_error_selection_changed)
+        self._error_table.cellDoubleClicked.connect(self._focus_error_row)
+        self._export_fit_params_button.clicked.connect(self._export_fit_params)
+        self._export_cal_data_button.clicked.connect(self._export_calibration_data)
 
     # ------------------------------------------------------------------ image
     def _open_image(self) -> None:
@@ -577,6 +757,7 @@ class PointMarkPage(BaseToolPage):
         self._selected_index = -1
         self._canvas.set_image(pixmap, source_size=(width, height), display_ratio=display_ratio)
         self._refresh()
+        self._set_fit_result(None)
         self._status.setText(f"已打开 {self._image_path.name}（{width}×{height}）")
 
     # ----------------------------------------------------------------- points
@@ -589,6 +770,7 @@ class PointMarkPage(BaseToolPage):
         self._points = append_point(self._points, point[0], point[1])
         self._selected_index = len(self._points) - 1
         self._refresh()
+        self._calibration_points_changed()
 
     def _remove_point_at(self, index: int) -> None:
         if not 0 <= index < len(self._points):
@@ -597,10 +779,11 @@ class PointMarkPage(BaseToolPage):
         self._points = remove_point(self._points, index)
         self._selected_index = -1
         self._refresh()
+        self._calibration_points_changed()
 
     def _start_point_move(self, index: int) -> None:
         self._points_before_drag = self._points
-        self._table.selectRow(index)
+        self._select_point(index)
 
     def _move_point(self, index: int, x: int, y: int) -> None:
         if self._points_before_drag is None or self._points[index] == (x, y):
@@ -619,6 +802,7 @@ class PointMarkPage(BaseToolPage):
         self._points_before_drag = None
         self._undo_button.setEnabled(True)
         self._status.setText(f"已移动第 {index + 1} 个点到 ({x}, {y})")
+        self._calibration_points_changed()
 
     def _delete_selected(self) -> None:
         if self._selected_index < 0:
@@ -634,6 +818,7 @@ class PointMarkPage(BaseToolPage):
         self._selected_index = -1
         self._refresh()
         self._status.setText("已清空所有标注点")
+        self._calibration_points_changed()
 
     def _undo(self) -> None:
         if not self._history:
@@ -644,16 +829,53 @@ class PointMarkPage(BaseToolPage):
         self._selected_index = -1
         self._refresh()
         self._status.setText("已撤销上一次标注操作")
+        self._calibration_points_changed()
 
     def _push_history(self) -> None:
         self._points_before_drag = None
         self._history.append(self._points)
 
     def _on_selection_changed(self) -> None:
-        rows = self._table.selectionModel().selectedRows() if self._table.selectionModel() else []
-        index = rows[0].row() if rows else -1
+        rows = self._table.selectionModel().selectedRows()
+        self._select_point(rows[0].row() if rows else -1)
+
+    def _select_point(self, index: int) -> None:
         self._selected_index = index
         self._canvas.set_selected_index(index)
+        with QSignalBlocker(self._table):
+            if index >= 0:
+                self._table.selectRow(index)
+            else:
+                self._table.clearSelection()
+        self._sync_error_selection()
+
+    def _sync_error_selection(self) -> None:
+        with QSignalBlocker(self._error_table):
+            result = self._fit_result
+            if result is not None and self._selected_index in result.ranked_indices:
+                self._error_table.selectRow(result.ranked_indices.index(self._selected_index))
+            else:
+                self._error_table.clearSelection()
+
+    def _error_point_index(self, row: int) -> int:
+        item = self._error_table.item(row, 0)
+        return item.data(Qt.ItemDataRole.UserRole) if item is not None else -1
+
+    def _on_error_selection_changed(self) -> None:
+        rows = self._error_table.selectionModel().selectedRows()
+        self._select_point(self._error_point_index(rows[0].row()) if rows else -1)
+
+    def _focus_error_row(self, row: int, _column: int) -> None:
+        index = self._error_point_index(row)
+        if index >= 0:
+            self._select_point(index)
+            self._canvas.focus_point(index)
+
+    def _focus_worst_point(self) -> None:
+        if self._fit_result is not None:
+            index = self._fit_result.worst_index
+            self._select_point(index)
+            self._canvas.focus_point(index)
 
     # ----------------------------------------------------------------- export
     def _export_points(self) -> None:
@@ -704,6 +926,7 @@ class PointMarkPage(BaseToolPage):
         self._selected_index = -1
         self._refresh()
         self._status.setText(f"已导入 {len(self._points)} 个点：{path}")
+        self._calibration_points_changed()
 
     def _copy_export_text(self) -> None:
         if not self._points:
@@ -714,6 +937,203 @@ class PointMarkPage(BaseToolPage):
 
     def _export_text(self) -> str:
         return render_export_text(build_snapshot(self._points).payload)
+
+    # ------------------------------------------------------------- calibration
+    def _default_dialog_dir(self) -> str:
+        if self._image_path is not None:
+            return str(self._image_path.parent)
+        if self._project_image_dir is not None:
+            return str(self._project_image_dir)
+        return ""
+
+    def _open_calibration_data(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入标定数据", self._default_dialog_dir(), "标定数据 (*.py *.json);;所有文件 (*.*)",
+        )
+        if path:
+            self.load_calibration_data_file(path)
+
+    def load_calibration_data_file(self, path: str, *, replace_pixels: bool | None = None) -> bool:
+        source = Path(path)
+        try:
+            bundle = parse_calibration_input_text(source.read_text(encoding="utf-8"), filename_hint=source.name)
+        except (OSError, ValueError) as exc:
+            self._show_calibration_error(f"导入标定数据失败：{exc}")
+            return False
+
+        if bundle.points_px is not None:
+            if replace_pixels is None:
+                replace_pixels = not self._points or QMessageBox.question(
+                    self, "导入标定数据",
+                    "检测到文件中同时包含像素坐标 listB，是否替换当前画布上的已标点位？",
+                ) == QMessageBox.StandardButton.Yes
+            if replace_pixels:
+                pixels = tuple(normalize_point(x, y) for x, y in bundle.points_px)
+                if self._canvas.has_image:
+                    pixels = tuple(clamp_point(point, *self._canvas.source_size) for point in pixels)
+                if self._points:
+                    self._push_history()
+                self._points = pixels
+                self._selected_index = -1
+                self._refresh()
+        self._physical_points = bundle.points_mm
+        self._side_tabs.setCurrentIndex(1)
+        if self._calibration_pairs_ready():
+            self.run_calibration_fit(silent_errors=True)
+        else:
+            message = self._calibration_count_warning()
+            self._set_fit_result(None, warning=message)
+            self._status.setText(message)
+        return True
+
+    def _open_poly_spec(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "加载多项式", self._default_dialog_dir(), "JSON 文件 (*.json);;所有文件 (*.*)",
+        )
+        if path:
+            self.load_poly_spec_file(path)
+
+    def load_poly_spec_file(self, path: str) -> bool:
+        source = Path(path)
+        try:
+            self._poly_spec = parse_poly_spec_text(source.read_text(encoding="utf-8"), label=source.name)
+        except (OSError, ValueError) as exc:
+            self._show_calibration_error(f"加载多项式失败：{exc}")
+            return False
+        if self._calibration_pairs_ready():
+            self.run_calibration_fit(silent_errors=True)
+        else:
+            self._calibration_points_changed()
+            self._refresh_calibration_summary()
+            if not self._cal_warning_banner.label.text():
+                self._status.setText(f"已加载多项式：{source.name}")
+        return True
+
+    def _calibration_pairs_ready(self) -> bool:
+        return bool(self._points) and len(self._points) == len(self._physical_points)
+
+    def _calibration_count_warning(self) -> str:
+        return f"点数不匹配：像素点 {len(self._points)} 个，物理点 {len(self._physical_points)} 个。"
+
+    def _calibration_points_changed(self) -> None:
+        pairs_ready = self._calibration_pairs_ready()
+        if pairs_ready and self._auto_refit_checkbox.isChecked():
+            self.run_calibration_fit(silent_errors=True)
+        elif self._fit_result is not None or self._physical_points:
+            warning = self._calibration_count_warning() if self._points and not pairs_ready else ""
+            self._set_fit_result(None, warning=warning)
+            if warning:
+                self._status.setText(warning)
+
+    def run_calibration_fit(self, *, silent_errors: bool = False) -> bool:
+        if not self._physical_points:
+            message = "请先导入物理坐标或 calibration_data.py"
+        else:
+            try:
+                result = fit_calibration(self._points, self._physical_points, self._poly_spec)
+            except ValueError as exc:
+                message = str(exc) if self._calibration_pairs_ready() else self._calibration_count_warning()
+            else:
+                self._set_fit_result(result, warning=result.expansion_warning)
+                self._status.setText(f"已拟合 {len(result.residuals)} 个点 · RMSE {result.rmse_mm:.3f} mm")
+                return True
+        self._set_fit_result(None, warning=message)
+        self._status.setText(message)
+        if not silent_errors:
+            QMessageBox.warning(self, "标定拟合", message)
+        return False
+
+    def _set_fit_result(self, result: CalibrationFitResult | None, *, warning: str = "") -> None:
+        self._fit_result = result
+        self._refresh_calibration()
+        self._set_calibration_warning(warning)
+
+    def _set_calibration_warning(self, message: str) -> None:
+        self._cal_warning_banner.set_status(message, "warning")
+        self._cal_warning_banner.setVisible(bool(message))
+
+    def _show_calibration_error(self, message: str) -> None:
+        self._set_calibration_warning(message)
+        self._status.setText(message)
+
+    def _refresh_calibration_summary(self) -> None:
+        self._cal_data_label.setText(f"物理点：{len(self._physical_points)} 个 · 多项式：{self._poly_spec.label}")
+
+    def _refresh_calibration_overlay(self) -> None:
+        self._canvas.set_calibration_overlay(self._fit_result, visible=self._show_overlay_checkbox.isChecked())
+
+    def _refresh_calibration(self) -> None:
+        self._refresh_calibration_summary()
+        result = self._fit_result
+        self._focus_worst_button.setEnabled(result is not None)
+        self._export_fit_params_button.setEnabled(result is not None)
+        self._export_cal_data_button.setEnabled(self._calibration_pairs_ready())
+        self._refresh_calibration_overlay()
+        with QSignalBlocker(self._error_table):
+            self._error_table.setRowCount(0)
+            if result is None:
+                self._cal_metrics_label.setText(EMPTY_METRICS)
+                self._cal_metrics_label.setToolTip("")
+                return
+            self._cal_metrics_label.setText(
+                f"RMSE: {result.rmse_mm:.3f} mm · 中位数: {result.median_error_mm:.3f} mm · "
+                f"最大误差: {result.max_error_mm:.3f} mm (#{result.worst_index + 1})"
+            )
+            self._cal_metrics_label.setToolTip(f"{result.x_expression}\n{result.y_expression}")
+            self._error_table.setRowCount(len(result.ranked_indices))
+            for row, index in enumerate(result.ranked_indices):
+                residual = result.residuals[index]
+                pixel_x, pixel_y = residual.pixel
+                mm_x, mm_y = residual.target_mm
+                values = (str(index + 1), f"{residual.error_mm:.4f}", f"{pixel_x:g}, {pixel_y:g}",
+                          f"{mm_x:.3f}, {mm_y:.3f}")
+                for column, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if column == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, index)
+                    self._error_table.setItem(row, column, item)
+        self._sync_error_selection()
+
+    def _export_fit_params(self) -> None:
+        start_dir = self._default_dialog_dir()
+        default_path = str(Path(start_dir) / "fit_params.json") if start_dir else "fit_params.json"
+        path, _ = QFileDialog.getSaveFileName(self, "导出拟合参数", default_path, "JSON 文件 (*.json)")
+        if path:
+            self.export_fit_params_to(path)
+
+    def export_fit_params_to(self, path: str) -> bool:
+        try:
+            if self._fit_result is None:
+                raise ValueError("请先完成标定拟合")
+            reference = parse_reference_point_text(self._ref_point_edit.text())
+            contents = render_fit_params_json(self._fit_result, reference_point=reference) + "\n"
+            Path(path).write_text(contents, encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            self._show_calibration_error(f"导出拟合参数失败：{exc}")
+            return False
+        self._set_calibration_warning(self._fit_result.expansion_warning)
+        self._status.setText(f"已导出拟合参数：{path}")
+        return True
+
+    def _export_calibration_data(self) -> None:
+        start_dir = self._default_dialog_dir()
+        default_path = str(Path(start_dir) / "calibration_data.py") if start_dir else "calibration_data.py"
+        path, _ = QFileDialog.getSaveFileName(self, "导出标定数据", default_path, "Python 文件 (*.py)")
+        if path:
+            self.export_calibration_data_to(path)
+
+    def export_calibration_data_to(self, path: str) -> bool:
+        try:
+            if not self._calibration_pairs_ready():
+                raise ValueError("导出需要数量相同的非空像素点和物理点")
+            Path(path).write_text(render_calibration_data_py(self._physical_points, self._points), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            self._show_calibration_error(f"导出标定数据失败：{exc}")
+            return False
+        self._set_calibration_warning(self._fit_result.expansion_warning if self._fit_result is not None else "")
+        self._status.setText(f"已导出标定数据：{path}")
+        return True
 
     # ---------------------------------------------------------------- refresh
     def _refresh(self) -> None:
@@ -759,3 +1179,9 @@ class PointMarkPage(BaseToolPage):
         self._history.clear()
         self._points_before_drag = None
         self._image_path = None
+        self._physical_points = ()
+        self._poly_spec = default_poly_spec()
+        self._selected_index = -1
+        self._ref_point_edit.clear()
+        self._refresh()
+        self._set_fit_result(None)

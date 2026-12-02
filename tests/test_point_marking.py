@@ -1,6 +1,7 @@
-"""Tests for the ordered point marking core and its Qt page adapter."""
+"""Tests for ordered point marking and the Qt calibration workflow."""
 from __future__ import annotations
 
+import json
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -8,10 +9,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
+from apps.point_marking.calibration_core import default_poly_spec, parse_calibration_data_py
 from apps.point_marking.point_core import (
     append_point,
     build_payload,
@@ -288,3 +290,276 @@ def test_right_click_removes_the_point_under_the_cursor(app, image_path):
     )
     assert page._points == ()
     page.close()
+
+
+@pytest.fixture
+def calibration_inputs(tmp_path):
+    true_pixels = tuple((x, y) for y in (30, 80, 135, 195) for x in (35, 110, 185, 265))
+    physical = tuple((0.6 * x + 0.1 * y + 12, -0.2 * x + 0.8 * y + 4) for x, y in true_pixels)
+    outlier = 5
+    marked_pixels = list(true_pixels)
+    marked_pixels[outlier] = (152, 80)
+    path = tmp_path / "calibration_data.py"
+    path.write_text(f"listA = {physical!r}\nlistB = {marked_pixels!r}\n", encoding="utf-8")
+    return path, tuple(marked_pixels), true_pixels, physical, outlier
+
+
+def test_calibration_import_ranks_residuals_and_paints_overlay(canvas_page, calibration_inputs, app):
+    page = canvas_page
+    path, marked_pixels, _, physical, outlier = calibration_inputs
+    assert page._side_tabs.currentIndex() == 0
+    assert page._cal_data_label.text() == "物理点：0 个 · 多项式：内置默认 (Yanfeng)"
+    assert page.load_calibration_data_file(str(path))
+    app.processEvents()
+
+    result = page._fit_result
+    assert result is not None
+    assert page._side_tabs.currentIndex() == 1
+    assert page._points == marked_pixels
+    assert page._physical_points == physical
+    assert f"物理点：{len(physical)} 个" in page._cal_data_label.text()
+    assert page._error_table.rowCount() == len(physical)
+    indices = [page._error_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+               for row in range(page._error_table.rowCount())]
+    assert tuple(indices) == result.ranked_indices
+    assert indices[0] == outlier
+    errors = [float(page._error_table.item(row, 1).text()) for row in range(len(indices))]
+    assert errors == sorted(errors, reverse=True)
+    assert f"RMSE: {result.rmse_mm:.3f} mm" in page._cal_metrics_label.text()
+    assert f"(#{outlier + 1})" in page._cal_metrics_label.text()
+    assert page._cal_metrics_label.toolTip() == f"{result.x_expression}\n{result.y_expression}"
+    assert page._cal_warning_banner.isVisible()
+    assert page._cal_warning_banner.label.text() == result.expansion_warning
+
+    canvas = page._canvas
+    canvas.fit_to_view()
+    assert canvas._calibration_result is result
+    back_projection = result.residuals[outlier].back_projected_px
+    assert back_projection is not None
+    marker = canvas._source_to_screen(marked_pixels[outlier])
+    target = canvas._source_to_screen(back_projection)
+    arrow_midpoint = ((marker + target) / 2).toPoint()
+    overlay = canvas.grab()
+    page._show_overlay_checkbox.click()
+    assert canvas._calibration_result is result
+    plain = canvas.grab()
+    assert overlay.toImage() != plain.toImage()
+    for position in (target.toPoint(), arrow_midpoint):
+        offset = (QPointF(position) * overlay.devicePixelRatio()).toPoint()
+        assert overlay.toImage().pixelColor(offset) != plain.toImage().pixelColor(offset)
+    page._show_overlay_checkbox.click()
+    assert canvas.grab().toImage() == overlay.toImage()
+
+
+def test_focus_drag_refit_and_undo_restore_calibration(canvas_page, calibration_inputs, app):
+    page = canvas_page
+    path, marked_pixels, true_pixels, _, outlier = calibration_inputs
+    assert page.load_calibration_data_file(str(path))
+    app.processEvents()
+    initial_result = page._fit_result
+    assert initial_result.worst_index == outlier
+
+    error_table = page._error_table
+    second_row = error_table.visualItemRect(error_table.item(1, 0)).center()
+    QTest.mouseClick(error_table.viewport(), Qt.MouseButton.LeftButton, pos=second_row)
+    assert page._selected_index == initial_result.ranked_indices[1]
+    worst_row = error_table.visualItemRect(error_table.item(0, 0)).center()
+    QTest.mouseClick(error_table.viewport(), Qt.MouseButton.LeftButton, pos=worst_row)
+    QTest.mouseDClick(error_table.viewport(), Qt.MouseButton.LeftButton, pos=worst_row)
+    assert page._selected_index == page._canvas._selected_index == outlier
+    assert [row.row() for row in page._table.selectionModel().selectedRows()] == [outlier]
+    assert [row.row() for row in error_table.selectionModel().selectedRows()] == [0]
+    canvas = page._canvas
+    assert canvas.zoom >= 1.5
+    center = QPointF(canvas.width() / 2, canvas.height() / 2)
+    assert canvas._source_to_screen(marked_pixels[outlier]) == center
+
+    start = center.toPoint()
+    destination = canvas._source_to_screen(true_pixels[outlier]).toPoint()
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=start)
+    QTest.mouseMove(canvas, destination)
+    assert page._points == true_pixels
+    assert page._fit_result is canvas._calibration_result is initial_result
+    assert not page._history
+    assert not canvas.grab().isNull()
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=destination)
+    assert page._fit_result is not initial_result
+    assert page._fit_result.rmse_mm < initial_result.rmse_mm
+    assert page._fit_result.max_error_mm < initial_result.max_error_mm
+    assert page._fit_result.rmse_mm < 1e-6
+    assert page._history == [marked_pixels]
+
+    page._undo_button.click()
+    assert page._points == marked_pixels
+    assert page._fit_result.rmse_mm == pytest.approx(initial_result.rmse_mm)
+    assert page._fit_result.max_error_mm == pytest.approx(initial_result.max_error_mm)
+    page._focus_worst_button.click()
+    assert page._selected_index == outlier
+    assert canvas._source_to_screen(marked_pixels[outlier]) == center
+
+
+def test_calibration_exports_reference_params_and_round_trip(canvas_page, calibration_inputs, tmp_path):
+    page = canvas_page
+    path, marked_pixels, _, physical, _ = calibration_inputs
+    assert page.load_calibration_data_file(str(path))
+    assert page._export_cal_data_button.isEnabled()
+    assert page._export_fit_params_button.isEnabled()
+
+    params = tmp_path / "fit_params.json"
+    page._ref_point_edit.setText("3369.92, 491.03")
+    assert page.export_fit_params_to(str(params))
+    contents = params.read_text(encoding="utf-8")
+    assert contents.endswith("\n")
+    assert json.loads(contents) == {
+        **page._fit_result.params_dict(), "_calibration_reference": [3369.92, 491.03],
+    }
+    page._ref_point_edit.setText("bad reference")
+    assert not page.export_fit_params_to(str(params))
+    assert "基准点" in page._status.text()
+    assert params.read_text(encoding="utf-8") == contents
+    page._ref_point_edit.clear()
+    assert page.export_fit_params_to(str(params))
+    assert json.loads(params.read_text(encoding="utf-8")) == page._fit_result.params_dict()
+
+    exported = tmp_path / "round_trip.py"
+    assert page.export_calibration_data_to(str(exported))
+    bundle = parse_calibration_data_py(exported.read_text(encoding="utf-8"))
+    assert bundle.points_px == marked_pixels
+    assert bundle.points_mm == physical
+    assert page.load_calibration_data_file(str(exported), replace_pixels=False)
+    assert page._fit_result.params_dict() == json.loads(params.read_text(encoding="utf-8"))
+
+
+def test_calibration_mismatch_custom_polynomial_and_lifecycle(canvas_page, calibration_inputs, image_path, tmp_path):
+    page = canvas_page
+    path, marked_pixels, _, physical, outlier = calibration_inputs
+    assert page.load_calibration_data_file(str(path))
+    page._remove_point_at(outlier)
+    assert page._fit_result is page._canvas._calibration_result is None
+    assert page._error_table.rowCount() == 0
+    assert "RMSE: —" in page._cal_metrics_label.text()
+    assert not page._cal_metrics_label.toolTip()
+    assert f"像素点 {len(physical) - 1} 个，物理点 {len(physical)} 个" in page._cal_warning_banner.label.text()
+    assert not page._export_fit_params_button.isEnabled()
+    assert not page._export_cal_data_button.isEnabled()
+    assert not page._focus_worst_button.isEnabled()
+
+    spec_path = tmp_path / "polynomials_fit.json"
+    spec_path.write_text(json.dumps({"polynomials": [
+        {"name": "x_new", "terms": [{"coef": "x_scale", "factors": [{"var": "x", "pow": 1}]},
+                                    {"coef": "x_offset"}]},
+        {"name": "y_new", "terms": [{"coef": "y_scale", "factors": [{"var": "y", "pow": 1}]},
+                                    {"coef": "y_offset"}]},
+    ]}), encoding="utf-8")
+    assert page.load_poly_spec_file(str(spec_path))
+    assert page._fit_result is None
+    page._undo()
+    assert page._fit_result.spec.label == spec_path.name
+    assert page._cal_warning_banner.isHidden()
+    assert spec_path.name in page._cal_data_label.text()
+    assert set(dict(page._fit_result.x_coefs)) == {"x_scale", "x_offset"}
+
+    page._auto_refit_checkbox.click()
+    page._clear_points()
+    assert page._cal_warning_banner.isHidden()
+    page._undo()
+    assert page._fit_result is None
+    assert page._points == marked_pixels
+    assert page._export_cal_data_button.isEnabled()
+    page._fit_cal_button.click()
+    assert page._fit_result.spec.label == spec_path.name
+    previous_fit = page._fit_result
+    assert page.load_poly_spec_file(str(spec_path))
+    assert page._fit_result is not previous_fit
+
+    page._load_image(str(image_path))
+    assert page._physical_points == physical
+    assert page._poly_spec.label == spec_path.name
+    assert page._fit_result is page._canvas._calibration_result is None
+    page.shutdown()
+    assert page._physical_points == ()
+    assert page._poly_spec == default_poly_spec()
+
+
+def test_calibration_pixel_replacement_prompt_normalizes_clamps_and_keeps_undo(canvas_page, tmp_path, monkeypatch):
+    page = canvas_page
+    page._add_point(18, 22)
+    original_history = page._history.copy()
+    path = tmp_path / "calibration_data.py"
+    path.write_text("listA = [[1, 2]]\nlistB = [[10.6, 300.1]]\n", encoding="utf-8")
+    prompts = []
+
+    def decline(_parent, _title, message):
+        prompts.append(message)
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", decline)
+    assert page.load_calibration_data_file(str(path))
+    assert "listB" in prompts[0]
+    assert page._points == ((18, 22),)
+    assert page._history == original_history
+    assert "至少需要" in page._cal_warning_banner.label.text()
+    assert page.load_calibration_data_file(str(path), replace_pixels=True)
+    assert len(prompts) == 1
+    assert page._points == ((11, 239),)
+    assert page._selected_index == -1
+    assert page._physical_points == ((1, 2),)
+    page._undo()
+    assert page._points == ((18, 22),)
+    assert page._history == original_history
+
+
+def test_physical_only_import_fits_when_missing_pixel_is_added(canvas_page, calibration_inputs, tmp_path, monkeypatch):
+    page = canvas_page
+    _, marked_pixels, _, physical, _ = calibration_inputs
+    physical_path = tmp_path / "physical.json"
+    physical_path.write_text(json.dumps(physical), encoding="utf-8")
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda _parent, _title, message: warnings.append(message))
+    page._side_tabs.setCurrentIndex(1)
+    page._fit_cal_button.click()
+    assert warnings == ["请先导入物理坐标或 calibration_data.py"]
+
+    assert page.load_calibration_data_file(str(physical_path))
+    assert page._physical_points == physical
+    assert not page._points
+    assert "像素点 0 个" in page._cal_warning_banner.label.text()
+    pixel_path = tmp_path / "pixels.json"
+    pixel_path.write_text(json.dumps(marked_pixels[:-1]), encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_args: (str(pixel_path), ""))
+    page._import_button.click()
+    assert page._points == marked_pixels[:-1]
+    assert page._fit_result is None
+    assert len(warnings) == 1
+    page._add_point(*marked_pixels[-1])
+    assert page._points == marked_pixels
+    assert page._fit_result is not None
+
+
+def test_calibration_tab_fits_populated_at_minimum_window(app, tmp_path, image_path, calibration_inputs):
+    from test_ui_layout import _problems
+
+    from cosmos_toolbox.app import ToolboxWindow
+    from cosmos_toolbox.project_context import ProjectContext
+
+    window = ToolboxWindow(context=ProjectContext(tmp_path / "state.json"))
+    try:
+        window.resize(960, 640)
+        window.show()
+        window.navigate("annotation.point_mark")
+        app.processEvents()
+        page = window.stack.currentWidget()
+        page._load_image(str(image_path))
+        assert page.load_calibration_data_file(str(calibration_inputs[0]))
+        app.processEvents()
+        assert window.width() == 960 and window.height() == 640
+        assert page._side_tabs.currentIndex() == 1
+        assert not _problems(window, page)
+        tab = page._side_tabs.currentWidget()
+        assert tab.horizontalScrollBar().maximum() == 0
+        tab.ensureWidgetVisible(page._export_cal_data_button)
+        button = page._export_cal_data_button
+        assert tab.viewport().rect().contains(button.mapTo(tab.viewport(), button.rect().bottomRight()))
+        assert not _problems(window, page)
+    finally:
+        window.close()
