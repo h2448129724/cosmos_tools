@@ -253,6 +253,12 @@ def _term_value(term: PolyTerm, x: float, y: float) -> float:
     return math.prod(_factor_base(factor, x, y) ** factor.power for factor in term.factors)
 
 
+def term_values(defn: PolyDefinition, x: float, y: float) -> tuple[float, ...]:
+    """Values of every term of ``defn`` at one pixel, in term order (one design-matrix row)."""
+
+    return tuple(_term_value(term, x, y) for term in defn.terms)
+
+
 def evaluate_poly(defn: PolyDefinition, coefs: Mapping[str, float], x: float, y: float) -> float:
     return math.fsum(coefs[term.coef] * _term_value(term, x, y) for term in defn.terms)
 
@@ -482,11 +488,24 @@ def fit_calibration(
     )
 
 
-def render_fit_params_json(result: CalibrationFitResult, *, reference_point: Point2D | None = None) -> str:
-    params: dict[str, dict[str, float] | Point2D] = {}
+def render_fit_params_json(
+    result: CalibrationFitResult, *, reference_point: Point2D | None = None,
+    hull_mm: Sequence[Point2D] | None = None,
+) -> str:
+    """fit_params JSON for the main program.
+
+    ``_calibration_hull_mm`` (optional) is the convex hull of the physical
+    points; readers that only evaluate the polynomials ignore it.
+    """
+
+    params: dict[str, object] = {}
     params.update(result.params_dict())
     if reference_point is not None:
         params["_calibration_reference"] = _point(reference_point, "基准点")
+    if hull_mm:
+        params["_calibration_hull_mm"] = [
+            [round(x, 3), round(y, 3)] for x, y in _points(hull_mm, "标定覆盖范围")
+        ]
     return json.dumps(params, indent=2, ensure_ascii=False)
 
 

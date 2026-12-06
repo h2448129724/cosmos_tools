@@ -1,12 +1,13 @@
 """图片点位标注、标定拟合与误差检查页面。"""
 from __future__ import annotations
 
-from math import hypot
+from datetime import datetime
+from math import hypot, isfinite
 from pathlib import Path
 
 import cv2
 from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -29,6 +30,25 @@ from PySide6.QtWidgets import (
 )
 
 from apps.data_tools.processing.image_io import read_image
+from apps.point_marking.calibration_analysis import (
+    FitParams,
+    LeaveOneOutReport,
+    ModelScore,
+    NextPointHint,
+    RegionStats,
+    candidate_specs,
+    check_point_order,
+    compare_mappings,
+    compare_models,
+    convex_hull,
+    describe_shift,
+    leave_one_out,
+    parse_fit_params_text,
+    predict_next_point,
+    recommend_model,
+    region_stats,
+    render_report,
+)
 from apps.point_marking.calibration_core import (
     CalibrationFitResult,
     Point2D,
@@ -90,6 +110,7 @@ class PointMarkCanvas(QWidget):
         self._selected_index = -1
         self._calibration_result: CalibrationFitResult | None = None
         self._show_calibration_overlay = True
+        self._next_hint: tuple[Point2D, str] | None = None
         self._drag_index = -1
         self._drag_origin: tuple[QPointF, Point] | None = None
         self._zoom = 1.0
@@ -129,6 +150,7 @@ class PointMarkCanvas(QWidget):
         self._points.clear()
         self._selected_index = -1
         self._calibration_result = None
+        self._next_hint = None
         self._reset_point_drag()
         self.fit_to_view()
         self.update()
@@ -150,12 +172,25 @@ class PointMarkCanvas(QWidget):
         self._show_calibration_overlay = visible
         self.update()
 
+    def set_next_hint(self, point: Point2D | None, label: str = "") -> None:
+        """Mark where the next point is expected (source pixels); None hides the marker."""
+
+        self._next_hint = None if point is None else ((float(point[0]), float(point[1])), label)
+        self.update()
+
     def focus_point(self, index: int, *, min_zoom: float = 1.5) -> None:
         if not self.has_image or not 0 <= index < len(self._points):
             return
+        self.focus_source(self._points[index], min_zoom=min_zoom)
+
+    def focus_source(self, point: Point | Point2D, *, min_zoom: float = 1.5) -> None:
+        """Center a source pixel in the view, zooming in to at least ``min_zoom``."""
+
+        if not self.has_image:
+            return
         self._zoom = max(self._zoom, min(self.MAX_ZOOM, min_zoom))
         center = QPointF(self.width() / 2, self.height() / 2)
-        self._offset += center - self._source_to_screen(self._points[index])
+        self._offset += center - self._source_to_screen(point)
         self.zoomChanged.emit(self._zoom)
         self.update()
 
@@ -297,6 +332,29 @@ class PointMarkCanvas(QWidget):
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawPolygon(QPolygonF([target, base + side, base - side]))
 
+    def _draw_next_hint(self, painter: QPainter) -> None:
+        if self._next_hint is None:
+            return
+        point, label = self._next_hint
+        screen = self._source_to_screen(point)
+        color = QColor("#7c3aed")
+        pen = QPen(color, 2, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawEllipse(screen, 14, 14)
+        painter.setPen(QPen(color, 1))
+        painter.drawLine(screen + QPointF(-20, 0), screen + QPointF(-8, 0))
+        painter.drawLine(screen + QPointF(8, 0), screen + QPointF(20, 0))
+        painter.drawLine(screen + QPointF(0, -20), screen + QPointF(0, -8))
+        painter.drawLine(screen + QPointF(0, 8), screen + QPointF(0, 20))
+        if label:
+            anchor = screen + QPointF(18, 18)
+            badge = QRectF(painter.fontMetrics().boundingRect(label))
+            badge.translate(anchor)
+            painter.fillRect(badge.adjusted(-3, -1, 3, 1), QBrush(QColor(255, 255, 255, 220)))
+            painter.setPen(color)
+            painter.drawText(anchor, label)
+
     # ----------------------------------------------------------------- events
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt method name
         painter = QPainter(self)
@@ -364,6 +422,7 @@ class PointMarkCanvas(QWidget):
             else:
                 painter.setPen(QPen(color))
                 painter.drawText(screen + QPointF(9, -9), str(index + 1))
+        self._draw_next_hint(painter)
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt method name
         if self._pixmap.isNull():
@@ -475,8 +534,8 @@ class PointMarkPage(BaseToolPage):
     tool_title = "点位标注与标定拟合"
     tool_nav_title = "点位标注"
     tool_icon = "✛"
-    tool_summary = "按顺序标点并导出坐标，拟合多项式标定，根据残差调整点位。"
-    tool_tags = ("标点", "坐标", "导出", "JSON", "标定", "多项式", "残差")
+    tool_summary = "按顺序标点并导出坐标，拟合多项式标定，用留一检验找出可疑点并导出检验报告。"
+    tool_tags = ("标点", "坐标", "导出", "JSON", "标定", "多项式", "残差", "留一", "检验报告")
 
     def __init__(self, main_window, parent=None):
         super().__init__(main_window, parent)
@@ -489,6 +548,13 @@ class PointMarkPage(BaseToolPage):
         self._physical_points: tuple[Point2D, ...] = ()
         self._poly_spec = default_poly_spec()
         self._fit_result: CalibrationFitResult | None = None
+        self._loo: LeaveOneOutReport | None = None
+        self._regions: RegionStats | None = None
+        self._next_hint: NextPointHint | None = None
+        self._order_warning = ""
+        self._model_scores: tuple[ModelScore, ...] = ()
+        self._model_advice = ""
+        self._shift_text = ""
         self._build_ui()
 
     def configure_paths(self, image_dir: str = "") -> None:
@@ -663,7 +729,16 @@ class PointMarkPage(BaseToolPage):
         self._auto_refit_checkbox.setChecked(True)
         layout.addWidget(ActionBar([self._show_overlay_checkbox, self._auto_refit_checkbox]))
 
-        self._error_table = self._make_point_table(["序号", "误差(mm)", "像素", "物理(mm)"])
+        self._next_label = QLabel()
+        self._next_label.setWordWrap(True)
+        set_ui_role(self._next_label, "muted")
+        layout.addWidget(self._next_label)
+        self._focus_next_button = QPushButton("定位下一个")
+        self._follow_next_checkbox = QCheckBox("标点后跳到下一个")
+        self._follow_next_checkbox.setChecked(True)
+        layout.addWidget(ActionBar([self._focus_next_button, self._follow_next_checkbox]))
+
+        self._error_table = self._make_point_table(["序号", "误差(mm)", "留一(mm)", "像素", "物理(mm)"])
         self._error_table.setMinimumHeight(100)
         header = self._error_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -678,6 +753,19 @@ class PointMarkPage(BaseToolPage):
         ref_row.addWidget(ref_label)
         ref_row.addWidget(self._ref_point_edit, 1)
         layout.addLayout(ref_row)
+
+        self._compare_models_button = QPushButton("多项式对比")
+        self._compare_previous_button = QPushButton("对比旧标定…")
+        self._export_report_button = QPushButton("导出检验报告")
+        layout.addWidget(ActionBar([
+            self._compare_models_button, self._compare_previous_button, self._export_report_button,
+        ]))
+        self._analysis_view = QPlainTextEdit()
+        self._analysis_view.setReadOnly(True)
+        self._analysis_view.setProperty("uiRole", "logViewer")
+        self._analysis_view.setPlaceholderText("多项式对比、和旧标定的对比结果显示在这里")
+        self._analysis_view.setMinimumHeight(90)
+        layout.addWidget(self._analysis_view)
 
         self._export_fit_params_button = QPushButton("导出 fit_params.json")
         self._export_cal_data_button = QPushButton("导出 calibration_data.py")
@@ -716,6 +804,10 @@ class PointMarkPage(BaseToolPage):
         self._show_overlay_checkbox.toggled.connect(self._refresh_calibration_overlay)
         self._error_table.itemSelectionChanged.connect(self._on_error_selection_changed)
         self._error_table.cellDoubleClicked.connect(self._focus_error_row)
+        self._focus_next_button.clicked.connect(self._focus_next_point)
+        self._compare_models_button.clicked.connect(self.run_model_comparison)
+        self._compare_previous_button.clicked.connect(self._open_previous_calibration)
+        self._export_report_button.clicked.connect(self._export_report)
         self._export_fit_params_button.clicked.connect(self._export_fit_params)
         self._export_cal_data_button.clicked.connect(self._export_calibration_data)
 
@@ -769,8 +861,13 @@ class PointMarkPage(BaseToolPage):
         self._push_history()
         self._points = append_point(self._points, point[0], point[1])
         self._selected_index = len(self._points) - 1
+        self._order_warning = self._order_check_message(self._selected_index)
         self._refresh()
         self._calibration_points_changed()
+        if self._order_warning:
+            self._status.setText(self._order_warning)
+        elif self._follow_next_checkbox.isChecked() and self._next_hint is not None:
+            self._canvas.focus_source(self._next_hint.predicted_px)
 
     def _remove_point_at(self, index: int) -> None:
         if not 0 <= index < len(self._points):
@@ -801,8 +898,10 @@ class PointMarkPage(BaseToolPage):
         self._history.append(self._points_before_drag)
         self._points_before_drag = None
         self._undo_button.setEnabled(True)
-        self._status.setText(f"已移动第 {index + 1} 个点到 ({x}, {y})")
+        self._order_warning = self._order_check_message(index)
+        self._status.setText(self._order_warning or f"已移动第 {index + 1} 个点到 ({x}, {y})")
         self._calibration_points_changed()
+        self._refresh_next_hint()
 
     def _delete_selected(self) -> None:
         if self._selected_index < 0:
@@ -826,6 +925,7 @@ class PointMarkPage(BaseToolPage):
             return
         self._points = self._history.pop()
         self._points_before_drag = None
+        self._order_warning = ""
         self._selected_index = -1
         self._refresh()
         self._status.setText("已撤销上一次标注操作")
@@ -833,6 +933,7 @@ class PointMarkPage(BaseToolPage):
 
     def _push_history(self) -> None:
         self._points_before_drag = None
+        self._order_warning = ""
         self._history.append(self._points)
 
     def _on_selection_changed(self) -> None:
@@ -1045,8 +1146,165 @@ class PointMarkPage(BaseToolPage):
 
     def _set_fit_result(self, result: CalibrationFitResult | None, *, warning: str = "") -> None:
         self._fit_result = result
+        self._loo = None
+        self._regions = None
+        self._model_scores = ()
+        self._model_advice = ""
+        self._shift_text = ""
+        if result is not None:
+            try:
+                self._loo = leave_one_out(self._points, self._physical_points, self._poly_spec)
+            except ValueError:
+                self._loo = None
+            else:
+                self._regions = region_stats(self._physical_points, self._loo.errors_mm)
         self._refresh_calibration()
-        self._set_calibration_warning(warning)
+        self._set_calibration_warning(self._combined_warning(warning))
+
+    def _combined_warning(self, warning: str) -> str:
+        parts = [self._order_warning, warning]
+        loo = self._loo
+        if loo is not None and loo.suspects:
+            listed = "、".join(f"#{index + 1}（{loo.errors_mm[index]:.2f} mm）" for index in loo.suspects)
+            parts.append(
+                f"留一误差明显偏大（> {loo.suspect_limit_mm:.2f} mm）：{listed}。"
+                "请核对：点错针孔、物理坐标抄错，或这一针扎偏了（例如靠边压脚倾斜）"
+            )
+        return "\n".join(part for part in parts if part)
+
+    def _order_check_message(self, index: int) -> str:
+        if not self._physical_points or index >= len(self._physical_points):
+            return ""
+        check = check_point_order(self._points, self._physical_points, index)
+        if check is None or not check.suspicious:
+            return ""
+        x, y = check.target_mm
+        return (
+            f"第 {index + 1} 个点离预测位置 {check.distance_mm:.1f} mm（物理点 ({x:.2f}, {y:.2f}) mm），"
+            "可能点错了针孔或顺序不对；拖到正确位置或撤销后重标"
+        )
+
+    def _refresh_next_hint(self) -> None:
+        physical = self._physical_points
+        pending = bool(physical) and len(self._points) < len(physical)
+        hint = predict_next_point(self._points, physical) if pending else None
+        self._next_hint = hint
+        self._focus_next_button.setEnabled(hint is not None)
+        if hint is not None:
+            x, y = hint.target_mm
+            self._next_label.setText(
+                f"下一个：第 {hint.index + 1} 个物理点 ({x:.2f}, {y:.2f}) mm，图上紫色虚线圈是预测位置"
+            )
+            self._canvas.set_next_hint(hint.predicted_px, f"下一个 #{hint.index + 1}")
+            return
+        self._canvas.set_next_hint(None)
+        if pending:
+            index = len(self._points)
+            x, y = physical[index]
+            self._next_label.setText(
+                f"下一个：第 {index + 1} 个物理点 ({x:.2f}, {y:.2f}) mm；再标几个分散的点后会预测它在图上的位置"
+            )
+        elif physical and self._points:
+            self._next_label.setText("物理点已全部标完")
+        else:
+            self._next_label.setText("导入物理坐标后，标点时会预测下一个点的位置并检查顺序")
+
+    def _focus_next_point(self) -> None:
+        if self._next_hint is not None:
+            self._canvas.focus_source(self._next_hint.predicted_px)
+
+    def _refresh_analysis_view(self) -> None:
+        sections = []
+        if self._model_scores:
+            lines = ["多项式对比（留一检验）："]
+            for score in self._model_scores:
+                if score.error:
+                    lines.append(f"  {score.label}：{score.error}")
+                else:
+                    lines.append(
+                        f"  {score.label}：{score.terms} 个系数 · 拟合 {score.fit_rmse_mm:.3f} · "
+                        f"留一 {score.loo_rmse_mm:.3f} · 留一最大 {score.loo_max_mm:.3f} mm"
+                    )
+            lines.append(self._model_advice)
+            sections.append("\n".join(lines))
+        if self._shift_text:
+            sections.append(self._shift_text)
+        self._analysis_view.setPlainText("\n\n".join(sections))
+
+    def run_model_comparison(self) -> bool:
+        if self._fit_result is None:
+            self._show_calibration_error("请先完成标定拟合")
+            return False
+        specs = (
+            self._poly_spec,
+            *(spec for spec in candidate_specs(self._points) if spec.label != self._poly_spec.label),
+        )
+        self._model_scores = compare_models(self._points, self._physical_points, specs)
+        self._model_advice = recommend_model(self._model_scores, self._poly_spec.label)
+        self._refresh_analysis_view()
+        self._status.setText(self._model_advice)
+        return True
+
+    def _open_previous_calibration(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择旧标定参数", self._default_dialog_dir(), "JSON 文件 (*.json);;所有文件 (*.*)",
+        )
+        if path:
+            self.compare_previous_calibration_file(path)
+
+    def compare_previous_calibration_file(self, path: str) -> bool:
+        result = self._fit_result
+        try:
+            if result is None:
+                raise ValueError("请先完成标定拟合")
+            old = parse_fit_params_text(Path(path).read_text(encoding="utf-8"), self._poly_spec)
+            new = FitParams(dict(result.x_coefs), dict(result.y_coefs), None)
+            xs = [point[0] for point in self._points]
+            ys = [point[1] for point in self._points]
+            shift = compare_mappings(self._poly_spec, old, self._poly_spec, new, (min(xs), min(ys), max(xs), max(ys)))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            self._show_calibration_error(f"对比旧标定失败：{exc}")
+            return False
+        self._shift_text = f"和旧标定 {Path(path).name} 对比（在当前标定点覆盖的像素范围内）：\n{describe_shift(shift)}"
+        self._refresh_analysis_view()
+        self._status.setText(self._shift_text.splitlines()[-1])
+        return True
+
+    def _export_report(self) -> None:
+        start_dir = self._default_dialog_dir()
+        name = f"{self._image_path.stem}_标定检验报告.md" if self._image_path is not None else "标定检验报告.md"
+        default_path = str(Path(start_dir) / name) if start_dir else name
+        path, _ = QFileDialog.getSaveFileName(self, "导出检验报告", default_path, "Markdown 文件 (*.md)")
+        if path:
+            self.export_report_to(path)
+
+    def export_report_to(self, path: str) -> bool:
+        result, loo, regions = self._fit_result, self._loo, self._regions
+        try:
+            if result is None or loo is None or regions is None:
+                raise ValueError("请先完成标定拟合（点数要多于多项式系数个数）")
+            text = render_report(
+                title="标定检验报告",
+                created=datetime.now().strftime("%Y-%m-%d %H:%M"),
+                image_name=self._image_path.name if self._image_path is not None else "",
+                spec_label=self._poly_spec.label,
+                expressions=(result.x_expression, result.y_expression),
+                loo=loo,
+                regions=regions,
+                hull=convex_hull(self._physical_points),
+                points_mm=self._physical_points,
+                points_px=self._points,
+                models=self._model_scores,
+                model_advice=self._model_advice,
+                shift_text=self._shift_text,
+                warnings=(result.expansion_warning,),
+            )
+            Path(path).write_text(text, encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            self._show_calibration_error(f"导出检验报告失败：{exc}")
+            return False
+        self._status.setText(f"已导出检验报告：{path}")
+        return True
 
     def _set_calibration_warning(self, message: str) -> None:
         self._cal_warning_banner.set_status(message, "warning")
@@ -1066,7 +1324,12 @@ class PointMarkPage(BaseToolPage):
         self._refresh_calibration_summary()
         result = self._fit_result
         self._focus_worst_button.setEnabled(result is not None)
+        self._compare_models_button.setEnabled(result is not None)
+        self._compare_previous_button.setEnabled(result is not None)
+        self._export_report_button.setEnabled(self._loo is not None)
         self._export_fit_params_button.setEnabled(result is not None)
+        self._refresh_next_hint()
+        self._refresh_analysis_view()
         self._export_cal_data_button.setEnabled(self._calibration_pairs_ready())
         self._refresh_calibration_overlay()
         with QSignalBlocker(self._error_table):
@@ -1075,23 +1338,37 @@ class PointMarkPage(BaseToolPage):
                 self._cal_metrics_label.setText(EMPTY_METRICS)
                 self._cal_metrics_label.setToolTip("")
                 return
-            self._cal_metrics_label.setText(
+            metrics = (
                 f"RMSE: {result.rmse_mm:.3f} mm · 中位数: {result.median_error_mm:.3f} mm · "
                 f"最大误差: {result.max_error_mm:.3f} mm (#{result.worst_index + 1})"
             )
+            loo, regions = self._loo, self._regions
+            if loo is not None and regions is not None:
+                metrics += (
+                    f"\n留一检验: RMSE {loo.rmse_mm:.3f} mm · 最大 {loo.max_mm:.3f} mm · "
+                    f"靠边 {regions.edge_count} 个 {regions.edge_rmse_mm:.3f} / 中间 {regions.inner_count} 个 "
+                    f"{regions.inner_rmse_mm:.3f} mm"
+                )
+            self._cal_metrics_label.setText(metrics)
             self._cal_metrics_label.setToolTip(f"{result.x_expression}\n{result.y_expression}")
             self._error_table.setRowCount(len(result.ranked_indices))
             for row, index in enumerate(result.ranked_indices):
                 residual = result.residuals[index]
                 pixel_x, pixel_y = residual.pixel
                 mm_x, mm_y = residual.target_mm
-                values = (str(index + 1), f"{residual.error_mm:.4f}", f"{pixel_x:g}, {pixel_y:g}",
-                          f"{mm_x:.3f}, {mm_y:.3f}")
+                loo_error = loo.errors_mm[index] if loo is not None else float("nan")
+                suspect = loo is not None and index in loo.suspects
+                loo_text = f"{loo_error:.4f}" if isfinite(loo_error) else "—"
+                values = (str(index + 1), f"{residual.error_mm:.4f}", loo_text + (" 请核对" if suspect else ""),
+                          f"{pixel_x:g}, {pixel_y:g}", f"{mm_x:.3f}, {mm_y:.3f}")
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                     if column == 0:
                         item.setData(Qt.ItemDataRole.UserRole, index)
+                    if suspect and column == 2:
+                        item.setForeground(QColor("#dc2626"))
+                        item.setToolTip("留一误差明显比其他点大，请核对这个点")
                     self._error_table.setItem(row, column, item)
         self._sync_error_selection()
 
@@ -1107,12 +1384,14 @@ class PointMarkPage(BaseToolPage):
             if self._fit_result is None:
                 raise ValueError("请先完成标定拟合")
             reference = parse_reference_point_text(self._ref_point_edit.text())
-            contents = render_fit_params_json(self._fit_result, reference_point=reference) + "\n"
+            contents = render_fit_params_json(
+                self._fit_result, reference_point=reference, hull_mm=convex_hull(self._physical_points),
+            ) + "\n"
             Path(path).write_text(contents, encoding="utf-8")
         except (OSError, ValueError) as exc:
             self._show_calibration_error(f"导出拟合参数失败：{exc}")
             return False
-        self._set_calibration_warning(self._fit_result.expansion_warning)
+        self._set_calibration_warning(self._combined_warning(self._fit_result.expansion_warning))
         self._status.setText(f"已导出拟合参数：{path}")
         return True
 
@@ -1152,6 +1431,7 @@ class PointMarkPage(BaseToolPage):
         self._canvas.set_selected_index(self._selected_index)
         self._preview.setPlainText(self._export_text())
         self._count_label.setText(describe_points(self._points))
+        self._refresh_next_hint()
         self._undo_button.setEnabled(bool(self._history))
         self._delete_button.setEnabled(bool(self._points))
         self._clear_button.setEnabled(bool(self._points))
@@ -1182,6 +1462,7 @@ class PointMarkPage(BaseToolPage):
         self._physical_points = ()
         self._poly_spec = default_poly_spec()
         self._selected_index = -1
+        self._order_warning = ""
         self._ref_point_edit.clear()
         self._refresh()
         self._set_fit_result(None)

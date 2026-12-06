@@ -329,7 +329,14 @@ def test_calibration_import_ranks_residuals_and_paints_overlay(canvas_page, cali
     assert f"(#{outlier + 1})" in page._cal_metrics_label.text()
     assert page._cal_metrics_label.toolTip() == f"{result.x_expression}\n{result.y_expression}"
     assert page._cal_warning_banner.isVisible()
-    assert page._cal_warning_banner.label.text() == result.expansion_warning
+    banner = page._cal_warning_banner.label.text()
+    assert banner.startswith(result.expansion_warning)
+    assert f"#{outlier + 1}（" in banner and "请核对" in banner
+    assert page._loo is not None and page._loo.suspects == (outlier,)
+    loo_cell = page._error_table.item(0, 2).text()
+    assert loo_cell.endswith("请核对") and float(loo_cell.split()[0]) == pytest.approx(
+        page._loo.errors_mm[outlier], abs=1e-4)
+    assert "留一检验: RMSE" in page._cal_metrics_label.text()
 
     canvas = page._canvas
     canvas.fit_to_view()
@@ -410,16 +417,19 @@ def test_calibration_exports_reference_params_and_round_trip(canvas_page, calibr
     assert page.export_fit_params_to(str(params))
     contents = params.read_text(encoding="utf-8")
     assert contents.endswith("\n")
-    assert json.loads(contents) == {
-        **page._fit_result.params_dict(), "_calibration_reference": [3369.92, 491.03],
-    }
+    data = json.loads(contents)
+    hull = data.pop("_calibration_hull_mm")
+    assert data == {**page._fit_result.params_dict(), "_calibration_reference": [3369.92, 491.03]}
+    assert len(hull) == 4  # the outer corners of the 4x4 grid of physical points
     page._ref_point_edit.setText("bad reference")
     assert not page.export_fit_params_to(str(params))
     assert "基准点" in page._status.text()
     assert params.read_text(encoding="utf-8") == contents
     page._ref_point_edit.clear()
     assert page.export_fit_params_to(str(params))
-    assert json.loads(params.read_text(encoding="utf-8")) == page._fit_result.params_dict()
+    without_reference = json.loads(params.read_text(encoding="utf-8"))
+    without_reference.pop("_calibration_hull_mm")
+    assert without_reference == page._fit_result.params_dict()
 
     exported = tmp_path / "round_trip.py"
     assert page.export_calibration_data_to(str(exported))
@@ -427,7 +437,7 @@ def test_calibration_exports_reference_params_and_round_trip(canvas_page, calibr
     assert bundle.points_px == marked_pixels
     assert bundle.points_mm == physical
     assert page.load_calibration_data_file(str(exported), replace_pixels=False)
-    assert page._fit_result.params_dict() == json.loads(params.read_text(encoding="utf-8"))
+    assert page._fit_result.params_dict() == without_reference
 
 
 def test_calibration_mismatch_custom_polynomial_and_lifecycle(canvas_page, calibration_inputs, image_path, tmp_path):
@@ -563,3 +573,77 @@ def test_calibration_tab_fits_populated_at_minimum_window(app, tmp_path, image_p
         assert not _problems(window, page)
     finally:
         window.close()
+
+
+def _line_scan_pairs():
+    """Physical points on a 7x8 grid and their pixels on a 320x240 test image."""
+
+    physical = [(10.0 + 12.0 * column, 5.0 + 9.0 * row) for row in range(7) for column in range(8)]
+    pixels = [(round(18 + 2.9 * x + 0.01 * y), round(225 - 3.1 * y + 0.02 * x)) for x, y in physical]
+    return physical, pixels
+
+
+def test_assisted_marking_predicts_the_next_point_and_flags_a_wrong_hole(canvas_page, tmp_path, app):
+    page = canvas_page
+    physical, pixels = _line_scan_pairs()
+    data = tmp_path / "physical.json"
+    data.write_text(json.dumps(physical), encoding="utf-8")
+    assert page.load_calibration_data_file(str(data))
+    assert page._next_hint is None
+    assert "第 1 个物理点" in page._next_label.text()
+
+    for x, y in pixels[:10]:
+        page._add_point(x, y)
+    hint = page._next_hint
+    assert hint is not None and hint.index == 10
+    assert abs(hint.predicted_px[0] - pixels[10][0]) < 2 and abs(hint.predicted_px[1] - pixels[10][1]) < 2
+    assert page._canvas._next_hint is not None and page._focus_next_button.isEnabled()
+    assert "下一个：第 11 个物理点" in page._next_label.text()
+    assert page._order_warning == ""
+
+    page._add_point(pixels[12][0], pixels[12][1])  # skipped one hole
+    assert "第 11 个点离预测位置" in page._order_warning
+    assert page._order_warning in page._cal_warning_banner.label.text()
+    assert page._status.text() == page._order_warning
+    page._undo()
+    assert page._order_warning == "" and len(page._points) == 10
+
+    for x, y in pixels[10:]:
+        page._add_point(x, y)
+    app.processEvents()
+    assert page._next_hint is None and page._next_label.text() == "物理点已全部标完"
+    assert page._fit_result is not None and page._loo is not None
+    assert "离预测位置" not in page._cal_warning_banner.label.text()
+
+
+def test_model_comparison_previous_calibration_and_report(canvas_page, calibration_inputs, tmp_path):
+    page = canvas_page
+    path = calibration_inputs[0]
+    assert page.load_calibration_data_file(str(path))
+    assert page.run_model_comparison()
+    text = page._analysis_view.toPlainText()
+    assert "多项式对比" in text and "全二次" in text and page._model_advice in text
+
+    old = tmp_path / "old_fit_params.json"
+    assert page.export_fit_params_to(str(old))
+    assert page.compare_previous_calibration_file(str(old))
+    assert "只有平移" in page._analysis_view.toPlainText()
+    params = json.loads(old.read_text(encoding="utf-8"))
+    params["x_new"] = {key: value * 1.02 for key, value in params["x_new"].items()}
+    old.write_text(json.dumps(params), encoding="utf-8")
+    assert page.compare_previous_calibration_file(str(old))
+    assert "相机很可能动过" in page._analysis_view.toPlainText()
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"x_new": {"zz": 1}}), encoding="utf-8")
+    assert not page.compare_previous_calibration_file(str(bad))
+    assert "和当前多项式不一致" in page._status.text()
+
+    report = tmp_path / "report.md"
+    assert page.export_report_to(str(report))
+    content = report.read_text(encoding="utf-8")
+    for fragment in ("# 标定检验报告", "留一检验", "需要核对的点", "多项式对比", "和上一次标定对比", "标定覆盖范围"):
+        assert fragment in content
+
+    page._clear_points()
+    assert not page._export_report_button.isEnabled()
+    assert not page.export_report_to(str(tmp_path / "empty.md"))

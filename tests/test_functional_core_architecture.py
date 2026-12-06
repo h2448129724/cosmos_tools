@@ -25,6 +25,7 @@ EXPECTED_CORE_NAMES = {
     "apps.cabf_flow.plan",
     "apps.point_marking.point_core",
     "apps.point_marking.calibration_core",
+    "apps.point_marking.calibration_analysis",
 }
 
 
