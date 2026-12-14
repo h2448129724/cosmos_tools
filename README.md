@@ -16,7 +16,17 @@
 .\启动Cosmos工具箱.ps1 --workspace plc
 ```
 
-启动脚本默认查找 conda 环境 `onnx-gpu` 的 Python；任何装好上述依赖的 Python 3.12+ 环境都可以运行，例如 `python -m cosmos_toolbox`。
+上面的 PowerShell 启动脚本默认使用 `onnx-gpu` 环境。任何装好上述依赖的 Python 3.12+ 环境都可以运行 `python -m cosmos_toolbox`。
+
+### Windows 桌面快捷方式（cabf）
+
+1. 确保 Conda 环境 `cabf` 已安装 `requirements.txt` 中的依赖。
+2. 在仓库根目录双击 **在桌面创建快捷方式.bat**。脚本会在当前用户的桌面创建 **Cosmos 工具箱 (cabf)**，已有的旧版快捷方式会保留。
+3. 以后双击桌面图标即可启动。工具箱目录搬家后，在新位置重新运行一次创建脚本即可更新快捷方式。
+
+将两个 BAT 和 `scripts` 目录留在仓库里。也可以直接双击 `start-cosmos-cabf.bat` 启动，或运行 `.\start-cosmos-cabf.bat --workspace plc` 进入 PLC 面板。
+
+如果启动器找不到 Conda，在 Anaconda Prompt 运行 `conda info --base`，将返回的目录加上 `\condabin\conda.bat`，设置为 Windows 用户环境变量 `COSMOS_CONDA_BAT`，例如 `D:\Miniconda3\condabin\conda.bat`。
 
 ## 项目工作台
 
