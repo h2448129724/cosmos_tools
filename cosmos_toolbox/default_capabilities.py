@@ -79,6 +79,7 @@ def _page_factory_for(factory_key: str):
         "ng_extract": _create_ng_extract_activity,
         "png_compress": _create_png_compress_activity,
         "database": _create_database_activity,
+        "plc": _create_plc_activity,
         "cabf_graph_editor": _create_cabf_graph_editor_activity,
         "dataset_review": _create_dataset_review_activity,
         "cabf_workflow": _create_cabf_workflow_activity,
@@ -89,6 +90,13 @@ def _page_factory_for(factory_key: str):
         return factories[factory_key]
     except KeyError as exc:
         raise KeyError(f"Unknown page factory key: {factory_key}") from exc
+
+
+def _create_plc_activity(runtime, parent):
+    from apps.plc_debug.page import PlcPage
+
+    directory = runtime.project_context.state_path.parent / "plc"
+    return PlcPage(parent, directory=directory, task_center=runtime.task_center)
 
 
 def _create_png_compress_activity(runtime, parent):

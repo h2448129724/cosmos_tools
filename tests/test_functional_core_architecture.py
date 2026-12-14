@@ -26,6 +26,8 @@ EXPECTED_CORE_NAMES = {
     "apps.point_marking.point_core",
     "apps.point_marking.calibration_core",
     "apps.point_marking.calibration_analysis",
+    "apps.plc_debug.codec",
+    "apps.plc_debug.core",
 }
 
 

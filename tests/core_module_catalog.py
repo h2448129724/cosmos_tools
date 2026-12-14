@@ -46,6 +46,8 @@ CORE_MODULES: tuple[CoreModule, ...] = (
     CoreModule("apps.point_marking.point_core", "apps/point_marking/point_core.py"),
     CoreModule("apps.point_marking.calibration_core", "apps/point_marking/calibration_core.py"),
     CoreModule("apps.point_marking.calibration_analysis", "apps/point_marking/calibration_analysis.py"),
+    CoreModule("apps.plc_debug.codec", "apps/plc_debug/codec.py"),
+    CoreModule("apps.plc_debug.core", "apps/plc_debug/core.py"),
 )
 
 

@@ -13,6 +13,7 @@
 .\启动Cosmos工具箱.ps1 --preflight      # 检查依赖
 .\启动Cosmos工具箱.ps1 --workspace image
 .\启动Cosmos工具箱.ps1 --workspace labeling
+.\启动Cosmos工具箱.ps1 --workspace plc
 ```
 
 启动脚本默认查找 conda 环境 `onnx-gpu` 的 Python；任何装好上述依赖的 Python 3.12+ 环境都可以运行，例如 `python -m cosmos_toolbox`。
@@ -41,11 +42,17 @@
 | --- | --- |
 | CAB-F | CAB-F 数据与标注流程、点边标注、CAB-F ROI 配置 |
 | 标注与复核 | 样本审阅、标注可视化、点位标注导出 |
-| 现场数据 | NG 原图提取（数据库 / Excel 两种来源）、数据库浏览 |
+| 现场数据 | NG 原图提取（数据库 / Excel 两种来源）、数据库浏览、PLC 在线调试 |
 | 图片处理 | 图片浏览、图片压缩、批量裁剪、逐张裁剪、自动分块、关键字划分、内侧 Mask、YAML ROI 编辑（通用） |
 | 产物 | 项目产物、任务与日志 |
 
 每类工作只有一个入口：人工筛选统一用“样本审阅”（A/D 翻页，S 保留，W 移除，Z 撤销，可多步撤销），CAB-F 流程里的“数据筛选”也是它；数据集校验与导出只在 CAB-F 流程第 4 步；通用 YAML ROI 编辑器遇到 CAB-F 配置会自动转到“CAB-F ROI 配置”，因为 CAB-F ROI 必须基于校准基准图坐标。
+
+### PLC 在线调试
+
+从“现场数据 → PLC 在线调试”进入，或运行 `python -m cosmos_toolbox --workspace plc`。默认打开离线模拟，点击“连接”即可试用监视表、单点写入回读、连续地址浏览、信号趋势和通讯日志。
+
+真实连接支持信捷 XD3E / XL3E、XD5E / XL5E 和通用 Modbus TCP。点表默认只读，调试点许可不会随 Excel 或设备配置保存。详见 [PLC 调试指南](PLC_DEBUG.md)。
 
 ### CAB-F 数据与标注流程
 
