@@ -67,7 +67,7 @@ def test_failure_preserves_original(tmp_path, monkeypatch, failure):
         original = module._transcode
         def change(*args, **kwargs):
             result = original(*args, **kwargs)
-            if str(args[0]) != str(path):
+            if str(args[0].name) != str(path):
                 module.os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 1000000))
             return result
         monkeypatch.setattr(module, '_transcode', change)
@@ -108,7 +108,7 @@ def test_refilter_verification_failure_does_not_replace(tmp_path, monkeypatch):
     real = module._decoded_hash
     def wrong_pixels(candidate):
         image, digest = real(candidate)
-        if str(candidate) != str(path):
+        if candidate != original_bytes:
             digest = (digest[0], digest[1], b'wrong')
         return image, digest
     monkeypatch.setattr(module, '_decoded_hash', wrong_pixels)

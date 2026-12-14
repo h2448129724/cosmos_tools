@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from types import SimpleNamespace
 
 from PySide6.QtCore import QEvent, Qt, QThread, Signal
@@ -31,11 +32,16 @@ class PngWorker(QThread):
 
     def run(self):
         report = dict(count=0, processed=0, failed=0, compressed=0, converted=0, saved=0, potential_saved=0, stopped=False)
+        started = time.monotonic()
+        processed_bytes = 0
+        scan_done = None
         try:
-            files = png_compress.scan_folders(self.options['sources'], self.options['recursive'], self.control)
-            report.update(count=len(files), bytes=sum(p.stat().st_size for p in files))
+            files = png_compress.scan_with_sizes(self.options['sources'], self.options['recursive'], self.control)
+            report.update(count=len(files), bytes=sum(size for _, size in files))
+            scan_done = time.monotonic()
+            report['scan_seconds'] = round(scan_done - started, 3)
             if not self.scan_only:
-                for index, path in enumerate(files):
+                for index, (path, size) in enumerate(files):
                     png_compress.checkpoint(self.control)
                     self.progress.emit(dict(current=index, total=len(files), message=f'处理中：{path}'))
                     try:
@@ -49,18 +55,26 @@ class PngWorker(QThread):
                         report['converted'] += result['status'] == 'converted'
                         report['potential_saved'] += result.get('potential_saved', 0)
                         report['saved'] += result['saved']
+                        processed_bytes += result.get('before', size)
                     except png_compress.Cancelled:
                         raise
                     except Exception as exc:
                         report['failed'] += 1
                         result = dict(path=str(path), error=f'{type(exc).__name__}: {exc}')
                     report['processed'] += 1
-                    self.progress.emit(dict(current=index + 1, total=len(files), message=json.dumps(result, ensure_ascii=False)))
+                    elapsed = time.monotonic() - scan_done
+                    speed = processed_bytes / 1024**2 / elapsed if elapsed else 0
+                    self.progress.emit(dict(current=index + 1, total=len(files), source_mib_s=round(speed, 1),
+                                            message=json.dumps(result, ensure_ascii=False)))
         except png_compress.Cancelled:
             report['stopped'] = True
         except Exception as exc:
             report['failed'] += 1
             self.error.emit(f'{type(exc).__name__}: {exc}')
+        finished = time.monotonic()
+        report['elapsed_seconds'] = round(finished - started, 3)
+        if not self.scan_only and scan_done is not None and finished > scan_done:
+            report['source_mib_s'] = round(processed_bytes / 1024**2 / (finished - scan_done), 1)
         self.result.emit(report)
 
 
@@ -201,6 +215,7 @@ class PngCompressPage(QWidget):
         self._status = StatusBanner('等待扫描或压缩')
         execution.body_layout.addWidget(self._status)
         self.progress = QProgressBar()
+        self.progress.setToolTip('平均处理速度按成功处理的原图大小计算，包含编解码、校验和暂停时间，不含扫描。')
         execution.body_layout.addWidget(self.progress)
         self._summary = MetricGrid()
         self._summary.hide()
@@ -278,6 +293,7 @@ class PngCompressPage(QWidget):
         self.log.clear()
         self._summary.hide()
         self._status.set_status('正在扫描 PNG 文件…', StatusTone.RUNNING)
+        self.progress.resetFormat()
         self.progress.setRange(0, 0)
         self.worker = PngWorker(dict(sources=sources, recursive=self.recursive.isChecked(), level=self.level.currentData(),
                                     optimize=self.optimize.isChecked(), mode=self.mode.currentData(), quality=self.quality.value(),
@@ -305,6 +321,8 @@ class PngCompressPage(QWidget):
             self._status.set_status('正在处理图片…', StatusTone.RUNNING)
         self.progress.setRange(0, fact['total'])
         self.progress.setValue(fact['current'])
+        if 'source_mib_s' in fact:
+            self.progress.setFormat(f"%v / %m  ·  %p%  ·  平均 {fact['source_mib_s']:.1f} MiB/s")
         self.log.appendPlainText(fact['message'])
 
     def _result(self, result):
@@ -329,6 +347,11 @@ class PngCompressPage(QWidget):
             f"失败/不支持 {result['failed']} 张，节省 {result['saved'] / 1024**2:.2f} MiB。"
             + (' 已停止。' if result['stopped'] else ''))
         self.log.appendPlainText('详细汇总：' + json.dumps(result, ensure_ascii=False))
+        if 'elapsed_seconds' in result:
+            timing = f"总用时 {result['elapsed_seconds']:.2f} 秒"
+            if 'source_mib_s' in result:
+                timing += f"，扫描 {result['scan_seconds']:.2f} 秒，平均处理原图 {result['source_mib_s']:.1f} MiB/s"
+            self.log.appendPlainText(timing)
         if result['potential_saved']:
             self.log.appendPlainText(f"JPG 相对 PNG 减少 {result['potential_saved'] / 1024**2:.2f} MiB；保留 PNG 时不释放磁盘空间。")
 

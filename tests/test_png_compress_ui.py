@@ -33,6 +33,7 @@ def test_page_and_scan(tmp_path):
 def test_multiple_folders_and_quality(tmp_path):
     app = QApplication.instance() or QApplication([])
     page = PngCompressPage()
+    app.processEvents()
     first, second = str(tmp_path / 'first'), str(tmp_path / 'second')
     page._append_sources([first])
     page._append_sources([first, second])
@@ -69,3 +70,34 @@ def test_worker_continues_after_bad_file(tmp_path):
     worker.run()
     assert results[0]['failed'] == 1
     assert results[0]['processed'] == 1
+
+
+def test_batch_speed_excludes_failed_files_and_scan_time(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from cosmos_toolbox import png_compress_ui as ui
+
+    app = QApplication.instance() or QApplication([])
+    page = PngCompressPage()
+    worker = PngWorker(dict(sources=[str(tmp_path)], recursive=True, level=6), False)
+    files = [(tmp_path / 'a.png', 8 * 1024**2), (tmp_path / 'b.png', 32 * 1024**2)]
+    times = iter([0, 5, 6, 7, 7])
+    monkeypatch.setattr(ui, 'time', SimpleNamespace(monotonic=lambda: next(times)))
+    monkeypatch.setattr(ui.png_compress, 'scan_with_sizes', lambda *args: files)
+
+    def compress(path, **options):
+        if path == files[1][0]:
+            raise ValueError('bad PNG')
+        return dict(status='compressed', saved=1)
+
+    monkeypatch.setattr(ui.png_compress, 'compress_file', compress)
+    reports = []
+    worker.result.connect(reports.append)
+    worker.progress.connect(page._progress)
+    worker.result.connect(page._result)
+    worker.run()
+    app.processEvents()
+    result = reports[0]
+    assert (result['scan_seconds'], result['elapsed_seconds'], result['source_mib_s']) == (5, 7, 4)
+    assert result['failed'] == 1 and result['compressed'] == 1
+    assert '4.0 MiB/s' in page.progress.format() and '总用时 7.00 秒' in page.log.toPlainText()
+    page.close()
